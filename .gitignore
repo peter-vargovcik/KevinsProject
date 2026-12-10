@@ -19,6 +19,8 @@ venv/
 build/
 temp/
 logs/
+data/train/**
+!data/train/.gitkeep
 *.zip
 models/teachable/*.zip
 models/teachable/archives/

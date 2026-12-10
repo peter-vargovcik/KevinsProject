@@ -256,15 +256,16 @@ def diagram_detection_pullover() -> Drawing:
 def diagram_dashboard_tabs() -> Drawing:
     d = Drawing(480, 120)
     tabs = [
-        (15, "Sonar", "Distances F/L/R"),
-        (110, "Pullover", "Manual + params"),
-        (205, "Detection", "Arm + preview"),
-        (300, "Drive", "Joystick + caps"),
-        (395, "Log", "Events"),
+        (8, "Sonar", "F/L/R"),
+        (86, "Pullover", "Params"),
+        (164, "Detection", "Arm"),
+        (242, "Train", "Capture"),
+        (320, "Drive", "Joystick"),
+        (398, "Log", "Events"),
     ]
     for x, title, sub in tabs:
-        _box(d, x, 45, 85, 50, f"{title}: {sub}")
-    _box(d, 15, 5, 465, 28, "Always visible: status strip + Quick actions + STOP / Power off", fill=PANEL, edge=MUTED)
+        _box(d, x, 45, 72, 50, f"{title}: {sub}")
+    _box(d, 8, 5, 462, 28, "Always visible: status strip + Quick actions + STOP / Power off", fill=PANEL, edge=MUTED)
     d.add(String(240, 105, "Dashboard layout (browser on port 8088)", fontSize=9, fillColor=MUTED, textAnchor="middle"))
     return d
 
@@ -557,7 +558,31 @@ def build():
         )
     )
 
-    story.append(Paragraph("6.6 Tab: Drive", st["h2"]))
+    story.append(Paragraph("6.6 Tab: Train (retrain from the car camera)", st["h2"]))
+    story.append(
+        Paragraph(
+            "Use this tab so the AI learns from the <b>same CSI camera angle</b> as the car. "
+            "Train and Detection cannot share the camera — Start preview disarms Detection.",
+            st["body"],
+        )
+    )
+    story.append(
+        bullets(
+            [
+                "<b>A. Capture on the Pi:</b> Start preview → pick class (<font face='Courier'>frwrd</font> / "
+                "<font face='Courier'>rvrs</font> / <font face='Courier'>Contrl</font>) → set duration / fps / "
+                "JPEG quality → Record burst (vary distance/angle) → repeat for all classes → Download dataset zip.",
+                "<b>B. Teachable Machine (laptop):</b> open "
+                "https://teachablemachine.withgoogle.com/train/image → create those three class names → "
+                "<b>Upload</b> each folder (not the laptop webcam) → Train → Export <b>Tensorflow Lite → Quantized</b>.",
+                "<b>C. Deploy:</b> Train tab → Upload model zip → Detection tab → Arm. Previous model is backed up "
+                "under <font face='Courier'>models/teachable/archives/</font>.",
+            ],
+            st,
+        )
+    )
+
+    story.append(Paragraph("6.7 Tab: Drive", st["h2"]))
     story.append(
         Paragraph(
             "Virtual joystick for Wi‑Fi testing. Turn <b>Pi control ON</b> first (AUTO mode + heartbeat). "
@@ -567,7 +592,7 @@ def build():
         )
     )
 
-    story.append(Paragraph("6.7 Tab: Log", st["h2"]))
+    story.append(Paragraph("6.8 Tab: Log", st["h2"]))
     story.append(
         Paragraph(
             "Scrolling list of events from the RP2040 and Pi (<font face='Courier'>OK,PULLOVER</font>, "

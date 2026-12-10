@@ -275,9 +275,12 @@ Browser: `http://192.168.1.152:8088/`
 - Pullover params (SIDE/BAND/FRONT/CREEP/STEER/STABLE/TIMEOUT) via `PULLOVER,SET` / `CFG?`
 - **Detection arm** → CSI + quantized TFLite; consecutive `wrong` → auto-pullover
 - Armed-only MJPEG preview (`/api/detection/mjpeg`)
+- **Train tab** → CSI live preview + configurable burst capture → download dataset zip → Teachable Machine on laptop → upload quantized TFLite zip back to Pi (`/api/train/...`)
 - Virtual joystick (Pi control ON → AUTO + capped DRIVE pulses)
 - Throttle caps default **25%**; joystick pulse ms
 - STOP / RESET / MANUAL / **Power off Pi** (confirm → `sudo shutdown -h now`)
+
+**Retrain model (vehicle camera angle):** Train tab → Start preview → Record burst per class (`frwrd` / `rvrs` / `Contrl`) → Download dataset zip → train at https://teachablemachine.withgoogle.com/train/image (upload folders, export **TFLite Quantized**) → Upload model zip on Train tab → Detection → Arm. Details: `models/teachable/README.md`.
 
 **LEDs (owned by `sonar-debug`):** green GPIO21 = ready (UART+UI), yellow GPIO16 = detection armed, red GPIO20 = wrong streak / pullover. Do not run `live_arrow_*` at the same time (GPIO busy).
 
@@ -316,7 +319,8 @@ Keep wheels lifted for early tests. Use `stop` if needed.
 ## Notes
 
 - LEDs: green GPIO21 = console ready, yellow GPIO16 = detection armed, red GPIO20 = wrong/pullover
-- Model: quantized `~/KevinsProject/models/teachable/model.tflite` + `labels.txt` (`frwrd`→correct, `rvrs`→wrong, `Contrl`→none)
+- Model: quantized `~/KevinsProject/models/teachable/model.tflite` + `labels.txt` (`frwrd`→correct, `rvrs`→wrong, `Contrl`→none); Train tab uploads backup under `models/teachable/archives/upload_*`
+- Train images on Pi: `~/KevinsProject/data/train/<class>/` (CSI exclusive vs Detection)
 - One-time TFLite install: `pip install ai-edge-litert`
 - One-time UART client: `pip install pyserial`
 - If you see `GPIO busy`, force kill, wait a few seconds, start again

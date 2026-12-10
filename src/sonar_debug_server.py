@@ -10,6 +10,7 @@ Features:
   - Status LEDs: green=ready, yellow=detection armed, red=wrong/pullover
   - Armed TFLite detection → consecutive wrong → auto-pullover
   - Armed-only MJPEG preview
+  - Train tab: CSI burst capture → Teachable Machine → model zip deploy
 
   http://<pi-ip>:8088/
 """
@@ -34,6 +35,7 @@ from flask import Flask, Response, jsonify, render_template_string, request
 from detection_worker import DETECTION_DEFAULTS, DetectionWorker  # noqa: E402
 from rp2040_uart import Rp2040Client, parse_status  # noqa: E402
 from status_leds import get_leds  # noqa: E402
+from train_capture import TrainCapture  # noqa: E402
 
 HOST = "0.0.0.0"
 PORT = 8088
@@ -109,6 +111,7 @@ _status_stop = threading.Event()
 _uart_fail_streak = 0
 _leds = get_leds()
 _detection: Optional[DetectionWorker] = None
+_train: Optional[TrainCapture] = None
 
 
 def _get_detection() -> DetectionWorker:
@@ -120,6 +123,23 @@ def _get_detection() -> DetectionWorker:
             on_log=_push_log,
         )
     return _detection
+
+
+def _camera_free_for_train() -> None:
+    """Release CSI from detection before Train preview."""
+    det = _get_detection()
+    if det.armed:
+        det.disarm()
+
+
+def _get_train() -> TrainCapture:
+    global _train
+    if _train is None:
+        _train = TrainCapture(
+            on_log=_push_log,
+            ensure_camera_free=_camera_free_for_train,
+        )
+    return _train
 
 
 def _auto_pullover(side: str) -> None:
@@ -260,6 +280,7 @@ def _snapshot() -> dict[str, Any]:
         snap["pullover"] = dict(_state.get("pullover") or PULLOVER_DEFAULTS)
         snap["log"] = list(_log)
     snap.update(_get_detection().snapshot())
+    snap.update(_get_train().snapshot())
     return snap
 
 
@@ -392,6 +413,48 @@ PAGE = r"""<!DOCTYPE html>
   }
   .tab-panel { display: none; }
   .tab-panel.active { display: block; }
+  .train-grid {
+    display: grid;
+    gap: 1rem;
+    grid-template-columns: 1.15fr 0.85fr;
+  }
+  @media (max-width: 980px) {
+    .train-grid { grid-template-columns: 1fr; }
+  }
+  .instructions {
+    font-size: .86rem;
+    line-height: 1.45;
+    color: var(--ink);
+  }
+  .instructions h3 {
+    margin: .85rem 0 .35rem;
+    font-size: .95rem;
+    color: var(--accent);
+  }
+  .instructions h3:first-child { margin-top: 0; }
+  .instructions ol { margin: .25rem 0 .5rem 1.15rem; padding: 0; }
+  .instructions li { margin: .28rem 0; }
+  .instructions a { color: #8ec7ff; }
+  .train-banner {
+    display: none;
+    margin: .5rem 0;
+    padding: .5rem .7rem;
+    border: 1px solid var(--bad);
+    color: #f0b4ae;
+    background: #2a1513;
+    font-size: .85rem;
+  }
+  .train-banner.show { display: block; }
+  .counts {
+    display: flex; flex-wrap: wrap; gap: .5rem;
+    font-family: "IBM Plex Mono", ui-monospace, monospace;
+    font-size: .82rem;
+  }
+  .counts span {
+    border: 1px solid var(--line);
+    padding: .25rem .55rem;
+    background: #12171c;
+  }
   .grid {
     display: grid;
     gap: 1rem;
@@ -514,6 +577,7 @@ PAGE = r"""<!DOCTYPE html>
     <button type="button" class="tab active" data-tab="sonar">Sonar</button>
     <button type="button" class="tab" data-tab="pullover">Pullover</button>
     <button type="button" class="tab" data-tab="detection">Detection</button>
+    <button type="button" class="tab" data-tab="train">Train</button>
     <button type="button" class="tab" data-tab="drive">Drive</button>
     <button type="button" class="tab" data-tab="log">Log</button>
   </nav>
@@ -633,6 +697,93 @@ PAGE = r"""<!DOCTYPE html>
           <button type="button" id="btnDetCfg" class="accent">Apply detection cfg</button>
         </div>
         <img id="detPreviewImg" class="preview" alt="detection preview (armed only)" src=""/>
+      </section>
+    </div>
+  </div>
+
+  <div class="tab-panel" id="tab-train">
+    <div class="train-grid">
+      <section class="panel">
+        <h2>Train — CSI capture</h2>
+        <div id="trainBanner" class="train-banner">Detection is armed — Start preview will disarm it so Train can use the CSI camera.</div>
+        <div class="row">
+          <button type="button" id="btnTrainPrevOn" class="ok">Start preview</button>
+          <button type="button" id="btnTrainPrevOff" class="bad">Stop preview</button>
+          <button type="button" id="btnTrainBurst" class="accent">Record burst</button>
+          <button type="button" id="btnTrainBurstStop" class="bad">Stop burst</button>
+          <button type="button" id="btnTrainOne">Capture 1 frame</button>
+        </div>
+        <div class="row">
+          <label class="cap">Class
+            <select id="trainClass" style="background:#12171c;color:var(--ink);border:1px solid var(--line);padding:.35rem">
+              <option value="frwrd" selected>frwrd (correct)</option>
+              <option value="rvrs">rvrs (wrong-way)</option>
+              <option value="Contrl">Contrl (empty/control)</option>
+            </select>
+          </label>
+          <label class="cap">Duration
+            <input type="range" id="trainDur" min="5" max="120" value="30"/>
+            <span class="capnum"><span id="trainDurN">30</span> s</span>
+          </label>
+          <label class="cap">Rate
+            <input type="range" id="trainFps" min="1" max="5" step="0.5" value="2"/>
+            <span class="capnum"><span id="trainFpsN">2</span> fps</span>
+          </label>
+          <label class="cap">JPEG quality
+            <input type="range" id="trainJpeg" min="60" max="95" value="85"/>
+            <span class="capnum"><span id="trainJpegN">85</span></span>
+          </label>
+        </div>
+        <div class="row">
+          <button type="button" id="btnTrainCfg" class="accent">Apply burst cfg</button>
+          <span class="hint" id="trainEst">Est. ~60 images / burst</span>
+          <span class="hint" id="trainBurstStatus">Burst idle</span>
+        </div>
+        <div class="counts" id="trainCounts">
+          <span>frwrd: 0</span><span>rvrs: 0</span><span>Contrl: 0</span>
+        </div>
+        <div class="row">
+          <button type="button" id="btnTrainClearClass">Clear class</button>
+          <button type="button" id="btnTrainClearAll" class="bad">Clear all images</button>
+          <a id="btnTrainZip" href="/api/train/dataset.zip"><button type="button">Download dataset zip</button></a>
+        </div>
+        <img id="trainPreviewImg" class="preview" alt="train CSI preview" src=""/>
+        <h2 style="margin-top:1rem">Deploy model</h2>
+        <p class="hint">Upload the Teachable Machine <b>Tensorflow Lite → Quantized</b> zip. Installs <code>model.tflite</code> + <code>labels.txt</code>, backs up the previous model, and disarms detection so the next Arm reloads.</p>
+        <div class="row">
+          <input type="file" id="trainModelFile" accept=".zip,application/zip"/>
+          <button type="button" id="btnTrainUpload" class="ok">Upload model zip</button>
+        </div>
+        <p class="hint" id="trainModelStatus">Model: —</p>
+      </section>
+      <section class="panel">
+        <h2>Instructions</h2>
+        <div class="instructions">
+          <h3>A. Capture on the Pi (this tab)</h3>
+          <ol>
+            <li>Disarm Detection (or press <b>Start preview</b> — it will disarm automatically). Only one feature can own the CSI camera.</li>
+            <li>Aim the car like a real drive. Live preview shows the vehicle camera angle.</li>
+            <li>Set <b>Class</b> to <code>frwrd</code> (correct arrow), <code>rvrs</code> (wrong-way), or <code>Contrl</code> (empty / no arrow).</li>
+            <li>Adjust <b>Duration</b>, <b>Rate (fps)</b>, and <b>JPEG quality</b>, then <b>Apply burst cfg</b>.</li>
+            <li>Press <b>Record burst</b>. During the burst, slightly vary distance and angle. Use <b>Stop burst</b> to end early, or <b>Capture 1 frame</b> for extras.</li>
+            <li>Repeat for all three classes. Check the counts, then <b>Download dataset zip</b> (folders <code>frwrd/</code>, <code>rvrs/</code>, <code>Contrl/</code>).</li>
+          </ol>
+          <h3>B. Upload + train in Teachable Machine (laptop)</h3>
+          <ol>
+            <li>On the laptop open <a href="https://teachablemachine.withgoogle.com/train/image" target="_blank" rel="noopener">teachablemachine.withgoogle.com/train/image</a> (Image project).</li>
+            <li>Create <b>exactly</b> three classes named <code>frwrd</code>, <code>rvrs</code>, and <code>Contrl</code> (spelling matters).</li>
+            <li>For each class: <b>Upload</b> → choose that folder from the unzipped dataset. Do <b>not</b> use the laptop webcam.</li>
+            <li>Click <b>Train Model</b>. Optionally check Preview with a few held-out looks.</li>
+            <li>Export Model → <b>Tensorflow Lite</b> → <b>Quantized</b> → Download the zip.</li>
+          </ol>
+          <h3>C. Deploy back to the Pi</h3>
+          <ol>
+            <li>On this tab: choose the downloaded zip → <b>Upload model zip</b>.</li>
+            <li>The Pi backs up the previous model under <code>models/teachable/archives/upload_…/</code> and installs the new files.</li>
+            <li>Go to the <b>Detection</b> tab → <b>Arm detection</b>. Confirm predictions. Wrong-way should drive the auto-pullover path as before.</li>
+            <li>If you rename classes, update label mapping in <code>detection_worker.py</code> (<code>normalize_status</code>). Unknown labels fall through to <code>none</code> (warned below after upload).</li>
+          </ol>
+        </div>
       </section>
     </div>
   </div>
@@ -774,6 +925,40 @@ function render(s) {
     img.dataset.live = "";
     img.removeAttribute("src");
   }
+  const timg = $("trainPreviewImg");
+  if (s.train_preview) {
+    if (!timg.dataset.live) {
+      timg.dataset.live = "1";
+      timg.src = "/api/train/mjpeg?t=" + Date.now();
+    }
+  } else {
+    timg.dataset.live = "";
+    timg.removeAttribute("src");
+  }
+  const banner = $("trainBanner");
+  if (banner) banner.classList.toggle("show", !!s.detection_armed && !s.train_preview);
+  syncTrainCfg(s.train_cfg);
+  const counts = s.train_counts || {};
+  $("trainCounts").innerHTML = ["frwrd","rvrs","Contrl"].map(c =>
+    `<span>${c}: ${counts[c] ?? 0}</span>`
+  ).join("");
+  if (s.train_est_images !== undefined) {
+    $("trainEst").textContent = `Est. ~${s.train_est_images} images / burst`;
+  }
+  if (s.train_burst) {
+    const rem = ((s.train_burst_remaining_ms || 0) / 1000).toFixed(1);
+    $("trainBurstStatus").textContent =
+      `Recording ${s.train_burst_class || "?"} — ${s.train_burst_saved || 0} saved — ${rem}s left`;
+  } else {
+    $("trainBurstStatus").textContent = "Burst idle";
+  }
+  const ms = s.train_model || {};
+  const labs = (ms.labels || []).join(", ") || "—";
+  let mtxt = `Model: ${ms.model_present ? "present" : "missing"} · labels: ${labs}`;
+  if (ms.unknown_labels && ms.unknown_labels.length) {
+    mtxt += ` · WARN unknown: ${ms.unknown_labels.join(", ")}`;
+  }
+  $("trainModelStatus").textContent = mtxt;
   if (typeof s.joystick_ms === "number" &&
       !(document.activeElement && document.activeElement.id === "joyMs")) {
     $("joyMs").value = s.joystick_ms;
@@ -782,7 +967,26 @@ function render(s) {
   if (s.log && s.log.length) $("log").textContent = s.log.join("\n");
   if (s.error) setErr(s.error); else if (!s.error) { /* keep last until cleared */ }
   if (s.detection_error) setErr(s.detection_error);
+  if (s.train_error) setErr(s.train_error);
   state.pi = !!s.pi_control;
+}
+
+function syncTrainCfg(c) {
+  if (!c) return;
+  const skip = document.activeElement && document.activeElement.id;
+  if (skip !== "trainClass" && c.class_name) $("trainClass").value = c.class_name;
+  if (skip !== "trainDur" && c.duration_s !== undefined) {
+    $("trainDur").value = c.duration_s;
+    $("trainDurN").textContent = c.duration_s;
+  }
+  if (skip !== "trainFps" && c.fps !== undefined) {
+    $("trainFps").value = c.fps;
+    $("trainFpsN").textContent = c.fps;
+  }
+  if (skip !== "trainJpeg" && c.jpeg_quality !== undefined) {
+    $("trainJpeg").value = c.jpeg_quality;
+    $("trainJpegN").textContent = c.jpeg_quality;
+  }
 }
 
 function syncDetCfg(c) {
@@ -924,6 +1128,60 @@ $("btnDetCfg").onclick = () => post("/api/detection/cfg", {
   correct_resets_streak: $("detCorrectReset").checked,
   disarm_after_pullover: $("detDisarmAfter").checked,
 });
+
+function updateTrainEst() {
+  const n = Math.round((+$("trainDur").value) * (+$("trainFps").value));
+  $("trainEst").textContent = `Est. ~${n} images / burst`;
+}
+$("trainDur").oninput = () => { $("trainDurN").textContent = $("trainDur").value; updateTrainEst(); };
+$("trainFps").oninput = () => { $("trainFpsN").textContent = $("trainFps").value; updateTrainEst(); };
+$("trainJpeg").oninput = () => { $("trainJpegN").textContent = $("trainJpeg").value; };
+$("btnTrainCfg").onclick = () => post("/api/train/cfg", {
+  class_name: $("trainClass").value,
+  duration_s: +$("trainDur").value,
+  fps: +$("trainFps").value,
+  jpeg_quality: +$("trainJpeg").value,
+});
+$("trainClass").onchange = () => post("/api/train/cfg", { class_name: $("trainClass").value });
+$("btnTrainPrevOn").onclick = () => post("/api/train/preview/on");
+$("btnTrainPrevOff").onclick = () => post("/api/train/preview/off");
+$("btnTrainBurst").onclick = async () => {
+  await post("/api/train/cfg", {
+    class_name: $("trainClass").value,
+    duration_s: +$("trainDur").value,
+    fps: +$("trainFps").value,
+    jpeg_quality: +$("trainJpeg").value,
+  });
+  return post("/api/train/burst/start");
+};
+$("btnTrainBurstStop").onclick = () => post("/api/train/burst/stop");
+$("btnTrainOne").onclick = async () => {
+  await post("/api/train/cfg", { class_name: $("trainClass").value });
+  return post("/api/train/capture");
+};
+$("btnTrainClearClass").onclick = () => {
+  if (!confirm("Clear all images for class " + $("trainClass").value + "?")) return;
+  return post("/api/train/clear", { class_name: $("trainClass").value });
+};
+$("btnTrainClearAll").onclick = () => {
+  if (!confirm("Clear ALL training images for every class?")) return;
+  return post("/api/train/clear", { all: true });
+};
+$("btnTrainUpload").onclick = async () => {
+  const f = $("trainModelFile").files && $("trainModelFile").files[0];
+  if (!f) { setErr("Choose a Teachable Machine TFLite Quantized zip first"); return; }
+  try {
+    setErr("");
+    const fd = new FormData();
+    fd.append("file", f);
+    const r = await fetch("/api/train/model/upload", { method: "POST", body: fd });
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(data.error || data.message || r.statusText);
+    render(data);
+  } catch (e) {
+    setErr(e.message);
+  }
+};
 
 /* ---- joystick ---- */
 const wrap = $("stickWrap");
@@ -1265,6 +1523,10 @@ def api_pullover_cfg_reload():
 @app.post("/api/detection/arm")
 def api_detection_arm():
     try:
+        # CSI is exclusive — stop Train preview before arming detection
+        tr = _get_train()
+        if tr.preview_active:
+            tr.stop_preview()
         if not _state.get("uart_ready"):
             # still allow arm if client opens
             _get_client()
@@ -1320,6 +1582,139 @@ def api_detection_mjpeg():
     return Response(generate(), mimetype="multipart/x-mixed-replace; boundary=frame")
 
 
+@app.post("/api/train/preview/on")
+def api_train_preview_on():
+    try:
+        _get_train().start_preview()
+        return jsonify(_snapshot())
+    except Exception as exc:
+        return _err(exc)
+
+
+@app.post("/api/train/preview/off")
+def api_train_preview_off():
+    try:
+        _get_train().stop_preview()
+        return jsonify(_snapshot())
+    except Exception as exc:
+        return _err(exc)
+
+
+@app.get("/api/train/cfg")
+def api_train_cfg_get():
+    return jsonify(_get_train().get_cfg())
+
+
+@app.post("/api/train/cfg")
+def api_train_cfg_set():
+    try:
+        data = request.get_json(force=True, silent=True) or {}
+        cfg = _get_train().update_cfg(data)
+        _push_log(
+            f"OK,TRAIN,CFG,{cfg['class_name']},{cfg['duration_s']}s,{cfg['fps']}fps,q={cfg['jpeg_quality']}"
+        )
+        return jsonify(_snapshot())
+    except Exception as exc:
+        return _err(exc)
+
+
+@app.post("/api/train/burst/start")
+def api_train_burst_start():
+    try:
+        _get_train().start_burst()
+        return jsonify(_snapshot())
+    except Exception as exc:
+        return _err(exc)
+
+
+@app.post("/api/train/burst/stop")
+def api_train_burst_stop():
+    try:
+        _get_train().stop_burst()
+        return jsonify(_snapshot())
+    except Exception as exc:
+        return _err(exc)
+
+
+@app.post("/api/train/capture")
+def api_train_capture():
+    try:
+        _get_train().capture_one()
+        return jsonify(_snapshot())
+    except Exception as exc:
+        return _err(exc)
+
+
+@app.post("/api/train/clear")
+def api_train_clear():
+    try:
+        data = request.get_json(force=True, silent=True) or {}
+        tr = _get_train()
+        if data.get("all"):
+            tr.clear_all()
+        else:
+            name = str(data.get("class_name") or tr.get_cfg()["class_name"])
+            tr.clear_class(name)
+        return jsonify(_snapshot())
+    except Exception as exc:
+        return _err(exc)
+
+
+@app.get("/api/train/dataset.zip")
+def api_train_dataset_zip():
+    try:
+        raw = _get_train().dataset_zip_bytes()
+        return Response(
+            raw,
+            mimetype="application/zip",
+            headers={
+                "Content-Disposition": "attachment; filename=train_dataset.zip",
+            },
+        )
+    except Exception as exc:
+        return _err(exc)
+
+
+@app.get("/api/train/mjpeg")
+def api_train_mjpeg():
+    tr = _get_train()
+
+    def generate():
+        while True:
+            if not tr.preview_active:
+                break
+            frame = tr.get_jpeg()
+            if frame is None:
+                time.sleep(0.05)
+                continue
+            yield (
+                b"--frame\r\n"
+                b"Content-Type: image/jpeg\r\n\r\n" + frame + b"\r\n"
+            )
+            time.sleep(0.05)
+
+    return Response(generate(), mimetype="multipart/x-mixed-replace; boundary=frame")
+
+
+@app.post("/api/train/model/upload")
+def api_train_model_upload():
+    try:
+        f = request.files.get("file")
+        if f is None or not f.filename:
+            raise RuntimeError("No file uploaded")
+        raw = f.read()
+        if not raw:
+            raise RuntimeError("Empty upload")
+        # Disarm so next Arm reloads interpreter with new weights
+        det = _get_detection()
+        if det.armed:
+            det.disarm()
+        _get_train().install_model_zip(raw)
+        return jsonify(_snapshot())
+    except Exception as exc:
+        return _err(exc)
+
+
 @app.post("/api/pullover/left")
 @app.post("/api/pullover/right")
 @app.post("/api/pullover/abort")
@@ -1360,6 +1755,10 @@ def api_poweroff():
     try:
         try:
             _get_detection().disarm()
+        except Exception:
+            pass
+        try:
+            _get_train().stop_preview()
         except Exception:
             pass
         _leds.all_off()
@@ -1432,6 +1831,11 @@ def _shutdown(*_args: Any) -> None:
     try:
         if _detection is not None:
             _detection.disarm()
+    except Exception:
+        pass
+    try:
+        if _train is not None:
+            _train.stop_preview()
     except Exception:
         pass
     try:

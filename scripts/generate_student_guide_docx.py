@@ -138,14 +138,15 @@ def save_diagrams() -> dict[str, Path]:
     d = ImageDraw.Draw(im)
     d.text((300, 10), "Dashboard layout (browser port 8088)", fill=(90, 90, 90), font=caption_f)
     tabs = [
-        (20, "Sonar: distances F/L/R"),
-        (210, "Pullover: manual + params"),
-        (400, "Detection: arm + preview"),
-        (590, "Drive: joystick + caps"),
-        (780, "Log: events"),
+        (15, "Sonar: F/L/R"),
+        (175, "Pullover: params"),
+        (335, "Detection: arm"),
+        (495, "Train: capture"),
+        (655, "Drive: joystick"),
+        (815, "Log: events"),
     ]
     for x, t in tabs:
-        _box(d, (x, 50, x + 180, 150), t, (227, 242, 253), (25, 118, 210), font_sm)
+        _box(d, (x, 50, x + 150, 150), t, (227, 242, 253), (25, 118, 210), font_sm)
     _box(
         d,
         (20, 180, 980, 240),
@@ -468,14 +469,32 @@ def build():
         "Model labels: frwrd → correct, rvrs → wrong, Contrl → none.",
     )
 
-    add_h(doc, "6.6 Tab: Drive", level=2)
+    add_h(doc, "6.6 Tab: Train (retrain from the car camera)", level=2)
+    add_p(
+        doc,
+        "Capture training images from the Pi CSI camera (same angle as detection). "
+        "Start preview → Record burst per class (frwrd / rvrs / Contrl) with configurable duration and fps → "
+        "Download dataset zip → on a laptop open Teachable Machine (Image), upload those folders "
+        "(do not use the laptop webcam), train, export Tensorflow Lite Quantized → Upload model zip on this tab → "
+        "Arm detection. Train and Detection cannot share the camera.",
+    )
+    add_bullets(
+        doc,
+        [
+            "A. Capture on the Pi dashboard Train tab.",
+            "B. Train at https://teachablemachine.withgoogle.com/train/image with exact class names.",
+            "C. Deploy the quantized zip via Upload model zip; previous model is backed up under archives/.",
+        ],
+    )
+
+    add_h(doc, "6.7 Tab: Drive", level=2)
     add_p(
         doc,
         "Virtual joystick for Wi‑Fi testing. Turn Pi control ON first. "
         "Throttle caps default to 25% so first tests are gentle.",
     )
 
-    add_h(doc, "6.7 Tab: Log", level=2)
+    add_h(doc, "6.8 Tab: Log", level=2)
     add_p(doc, "Scrolling list of events from the RP2040 and Pi — great for debugging demos.")
 
     add_h(doc, "7. Detection → pull-over workflow")

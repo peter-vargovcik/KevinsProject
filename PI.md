@@ -63,7 +63,7 @@ pkill -f '/home/pi/KevinsProject/src/main.py'
 
 ## Teachable Machine (TFLite) + LEDs
 
-Put `model.tflite` and `labels.txt` in `models/teachable/` (see that folder's README). Classes: `correct`, `wrong`, `none`.
+Put `model.tflite` and `labels.txt` in `models/teachable/` (see that folder's README). Labels: `frwrd` / `rvrs` / `Contrl` → correct / wrong / none. Retrain from the car CSI via dashboard **Train** tab (burst capture → Teachable Machine on laptop → upload quantized zip).
 
 ```bash
 source ~/arrow-env/bin/activate

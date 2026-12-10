@@ -414,6 +414,65 @@ class Rp2040Client:
             raise RuntimeError(line)
         return line
 
+    def gradstop(self, timeout_s: Optional[float] = None) -> str:
+        self.send_raw("GRADSTOP")
+        line = self.wait_line(
+            prefixes=("OK,GRADSTOP", "ERR,"), timeout_s=timeout_s
+        )
+        if line.startswith("ERR,"):
+            raise RuntimeError(line)
+        return line
+
+    def gradstop_abort(self, timeout_s: Optional[float] = None) -> str:
+        self.send_raw("GRADSTOP,ABORT")
+        line = self.wait_line(
+            prefixes=("ERR,GRADSTOP,ABORT", "OK,GRADSTOP,ABORT", "ERR,"),
+            timeout_s=timeout_s,
+        )
+        return line
+
+    def gradstop_cfg(self, timeout_s: Optional[float] = None) -> dict:
+        """Query GRADSTOP,CFG? → {duration_ms}."""
+        self.send_raw("GRADSTOP,CFG?")
+        line = self.wait_line(
+            prefixes=("OK,GRADSTOP,CFG,", "ERR,"), timeout_s=timeout_s
+        )
+        if line.startswith("ERR,"):
+            raise RuntimeError(line)
+        parts = line.split(",")
+        # OK,GRADSTOP,CFG,<duration_ms>
+        if len(parts) < 4:
+            raise RuntimeError(f"Bad gradstop CFG: {line!r}")
+        return {"duration_ms": int(parts[3])}
+
+    def gradstop_set(
+        self, key: str, value: int, timeout_s: Optional[float] = None
+    ) -> str:
+        """Set one gradstop tunable (DURATION)."""
+        key_u = key.strip().upper()
+        self.send_raw(f"GRADSTOP,SET,{key_u},{int(value)}")
+        line = self.wait_line(
+            prefixes=(f"OK,GRADSTOP,SET,{key_u}", "ERR,"), timeout_s=timeout_s
+        )
+        if line.startswith("ERR,"):
+            raise RuntimeError(line)
+        return line
+
+    def wait_gradstop_done(self, timeout_s: float = 20.0) -> str:
+        """Wait for DONE,GRADSTOP or a GRADSTOP / shared safety error."""
+        line = self.wait_line(
+            prefixes=(
+                "DONE,GRADSTOP",
+                "ERR,GRADSTOP,",
+                "ERR,PI_TIMEOUT",
+                "ERR,RC_LOST",
+            ),
+            timeout_s=timeout_s,
+        )
+        if line.startswith("ERR,"):
+            raise RuntimeError(line)
+        return line
+
     def sonar_on(self, timeout_s: Optional[float] = None) -> str:
         """Enable continuous RANGE3,front,left,right (no motion)."""
         self.send_raw("SONAR,ON")

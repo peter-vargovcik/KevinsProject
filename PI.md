@@ -89,6 +89,8 @@ pkill -f '/home/pi/KevinsProject/src/live_arrow_tflite.py'
 UART to RP2040: `/dev/serial0` @ 115200 (Pi GPIO14 TX → GP13 RX, GP12 TX → Pi GPIO15 RX, GND).  
 Full commands: [COMMANDS.md](COMMANDS.md).
 
+Wrong-way emergency (dashboard Detection tab): default **GRADSTOP** (RP2040 ramps throttle to neutral, then latched STOP — clear with `RESET`). Optional **Pullover** LEFT/RIGHT instead.
+
 ```bash
 source ~/arrow-env/bin/activate
 pip install pyserial   # once

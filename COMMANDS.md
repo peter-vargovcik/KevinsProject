@@ -273,8 +273,9 @@ Browser: `http://192.168.1.152:8088/`
 - Live STATUS + sonar gauges (`SONAR,ON` / `OFF`)
 - Pull-over LEFT / RIGHT / ABORT
 - Pullover params (SIDE/BAND/FRONT/CREEP/STEER/STABLE/TIMEOUT) via `PULLOVER,SET` / `CFG?`
-- **Detection arm** → CSI + quantized TFLite; consecutive `wrong` → auto-pullover
+- **Detection arm** → CSI + quantized TFLite; consecutive `wrong` → **auto emergency** (default **GRADSTOP**; dashboard can select Pullover instead)
 - Armed-only MJPEG preview (`/api/detection/mjpeg`)
+- **GRADSTOP** — RP2040 ramps throttle to neutral then latches STOP (`RESET` to clear). UART: `GRADSTOP` / `GRADSTOP,ABORT` / `GRADSTOP,CFG?` / `GRADSTOP,SET,DURATION,2500`
 - **Train tab** → CSI live preview + configurable burst capture → **Download frwrd/rvrs/Contrl** (or all) → Teachable Machine on laptop → **Upload model to Pi** (`/api/train/dataset/<class>.zip`, `/api/train/model/upload`)
 - Virtual joystick (Pi control ON → AUTO + capped DRIVE pulses)
 - Throttle caps default **25%**; joystick pulse ms
@@ -290,6 +291,9 @@ UART (examples):
 PULLOVER,CFG?
 PULLOVER,SET,SIDE,15
 PULLOVER,SET,STABLE,800
+GRADSTOP,CFG?
+GRADSTOP,SET,DURATION,2500
+GRADSTOP
 ```
 
 **Start on boot** (systemd + 60 s health watchdog):
@@ -318,7 +322,8 @@ Keep wheels lifted for early tests. Use `stop` if needed.
 
 ## Notes
 
-- LEDs: green GPIO21 = console ready, yellow GPIO16 = detection armed, red GPIO20 = wrong/pullover
+- LEDs: green GPIO21 = console ready, yellow GPIO16 = detection armed, red GPIO20 = wrong/emergency
+- Wrong-way default emergency: **GRADSTOP** (latched STOP at end → `RESET`); switch to Pullover on Detection tab if preferred
 - Model: quantized `~/KevinsProject/models/teachable/model.tflite` + `labels.txt` (`frwrd`→correct, `rvrs`→wrong, `Contrl`→none); Train tab uploads backup under `models/teachable/archives/upload_*`
 - Train images on Pi: `~/KevinsProject/data/train/<class>/` (CSI exclusive vs Detection)
 - One-time TFLite install: `pip install ai-edge-litert`

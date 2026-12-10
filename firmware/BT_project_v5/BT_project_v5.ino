@@ -37,6 +37,10 @@
 //   PULLOVER,SET,STEER,28
 //   PULLOVER,SET,STABLE,400
 //   PULLOVER,SET,TIMEOUT,15000
+//   GRADSTOP                 // ramp throttle to neutral, then latched STOP
+//   GRADSTOP,ABORT
+//   GRADSTOP,CFG?
+//   GRADSTOP,SET,DURATION,2500
 //
 // All commands end with '\n'.
 // ============================================================
@@ -130,6 +134,11 @@ const uint32_t SONAR_GAP_MS = 60;         // stagger sensors
 // Must be > (enabled_count * SONAR_GAP_MS) or a channel goes stale → -1.
 const uint32_t SONAR_STALE_MS = 450;
 
+// Gradual stop (wrong-way emergency): ramp throttle → neutral, then latch STOP.
+uint32_t gradStopDurationMs = 2500;
+uint32_t gradStopStartMs = 0;
+int gradStopStartThrottle = RC_NEUTRAL;
+
 // Serial receive buffer
 const size_t COMMAND_BUFFER_SIZE = 64;
 
@@ -182,7 +191,8 @@ enum ControlMode {
   MODE_MANUAL,
   MODE_AUTO,
   MODE_OVERRIDE,
-  MODE_PULLOVER
+  MODE_PULLOVER,
+  MODE_GRADSTOP
 };
 
 ControlMode mode = MODE_MANUAL;
@@ -536,12 +546,16 @@ bool startPullover(int side) {
   if (mode == MODE_OVERRIDE) {
     return false;
   }
+  if (mode == MODE_GRADSTOP) {
+    return false;
+  }
   if (!rcOK) {
     return false;
   }
 
   cancelDrive();
   clearOverrideState();
+  cancelGradStop();
   pulloverSide = (PulloverSide)side;
   pulloverStartMs = millis();
   pulloverStableStartMs = 0;
@@ -616,6 +630,100 @@ void updatePullover() {
   // Apply creep with pullover-specific throttle (bypass normal CAP)
   steerOutput = constrain(steerPulse, RC_MIN, RC_MAX);
   throttleOutput = constrain(thrPulse, RC_MIN, RC_MAX);
+  steeringServo.writeMicroseconds(steerOutput);
+  throttleESC.writeMicroseconds(throttleOutput);
+}
+
+// ---------------- GRADUAL STOP (GRADSTOP) --------------------
+
+void cancelGradStop() {
+  gradStopStartMs = 0;
+  gradStopStartThrottle = RC_NEUTRAL;
+}
+
+void finishGradStopLatched() {
+  cancelGradStop();
+  emergencyStop();
+  Serial1.println("DONE,GRADSTOP");
+}
+
+void gradStopAbortByPi() {
+  cancelGradStop();
+  mode = MODE_MANUAL;
+  armed = false;
+  neutralStartMs = 0;
+  setNeutral();
+  Serial1.println("ERR,GRADSTOP,ABORT");
+}
+
+// Pi takeover: seizes outputs even if TX sticks are not centered.
+bool startGradStop() {
+  if (stopLatched) {
+    return false;
+  }
+  if (mode == MODE_OVERRIDE) {
+    return false;
+  }
+  if (mode == MODE_PULLOVER || mode == MODE_GRADSTOP) {
+    return false;
+  }
+  if (!rcOK) {
+    return false;
+  }
+
+  // Capture current output before cancelling other motion.
+  int startThr = throttleOutput;
+  cancelDrive();
+  clearOverrideState();
+  cancelPullover();
+
+  gradStopStartThrottle = constrain(startThr, RC_MIN, RC_MAX);
+  gradStopStartMs = millis();
+  lastPiHeartbeatMs = millis();
+  mode = MODE_GRADSTOP;
+  armed = true;
+  neutralStartMs = 0;
+
+  steerOutput = RC_NEUTRAL;
+  throttleOutput = gradStopStartThrottle;
+  steeringServo.writeMicroseconds(steerOutput);
+  throttleESC.writeMicroseconds(throttleOutput);
+  return true;
+}
+
+void updateGradStop() {
+  uint32_t nowMs = millis();
+
+  if ((uint32_t)(nowMs - lastPiHeartbeatMs) > PI_HEARTBEAT_TIMEOUT_MS) {
+    cancelGradStop();
+    emergencyStop();
+    Serial1.println("ERR,PI_TIMEOUT");
+    return;
+  }
+
+  if (!rcOK) {
+    cancelGradStop();
+    emergencyStop();
+    Serial1.println("ERR,RC_LOST");
+    return;
+  }
+
+  uint32_t dur = gradStopDurationMs;
+  if (dur < 500) dur = 500;
+  if (dur > 10000) dur = 10000;
+
+  uint32_t elapsed = nowMs - gradStopStartMs;
+  if (elapsed >= dur) {
+    finishGradStopLatched();
+    return;
+  }
+
+  // Linear ramp startThr → RC_NEUTRAL over duration.
+  long delta = (long)RC_NEUTRAL - (long)gradStopStartThrottle;
+  long thr = (long)gradStopStartThrottle + (delta * (long)elapsed) / (long)dur;
+
+  steerOutput = RC_NEUTRAL;
+  throttleOutput = constrain((int)thr, RC_MIN, RC_MAX);
   steeringServo.writeMicroseconds(steerOutput);
   throttleESC.writeMicroseconds(throttleOutput);
 }
@@ -759,6 +867,7 @@ void enterPiOverride() {
   cancelDrive();
   clearOverrideState();
   cancelPullover();
+  cancelGradStop();
   mode = MODE_OVERRIDE;
   armed = false;
   neutralStartMs = 0;
@@ -786,6 +895,7 @@ void enterManualDisarmed() {
   cancelDrive();
   clearOverrideState();
   cancelPullover();
+  cancelGradStop();
   setNeutral();
 }
 
@@ -797,6 +907,7 @@ void emergencyStop() {
   cancelDrive();
   clearOverrideState();
   cancelPullover();
+  cancelGradStop();
   setNeutral();
 }
 
@@ -858,6 +969,7 @@ const char* modeName() {
 
   if (mode == MODE_OVERRIDE) return "OVERRIDE";
   if (mode == MODE_PULLOVER) return "PULLOVER";
+  if (mode == MODE_GRADSTOP) return "GRADSTOP";
   return mode == MODE_AUTO ? "AUTO" : "MANUAL";
 }
 
@@ -886,7 +998,7 @@ void sendStatus() {
   Serial1.print(',');
   Serial1.print(reverseCap);
   Serial1.print(',');
-  Serial1.print((driveActive || overrideDriveActive || mode == MODE_PULLOVER) ? 1 : 0);
+  Serial1.print((driveActive || overrideDriveActive || mode == MODE_PULLOVER || mode == MODE_GRADSTOP) ? 1 : 0);
   Serial1.print(',');
   Serial1.println(millis());
 }
@@ -939,6 +1051,9 @@ void handleCommand(char* line) {
     if (mode == MODE_PULLOVER) {
       cancelPullover();
     }
+    if (mode == MODE_GRADSTOP) {
+      cancelGradStop();
+    }
     piEmergencyStop();
     Serial1.println("OK,STOP");
     return;
@@ -946,6 +1061,9 @@ void handleCommand(char* line) {
   if (strcmp(line, "ESTOP") == 0) {
     if (mode == MODE_PULLOVER) {
       cancelPullover();
+    }
+    if (mode == MODE_GRADSTOP) {
+      cancelGradStop();
     }
     piEmergencyStop();
     Serial1.println("OK,ESTOP");
@@ -957,6 +1075,14 @@ void handleCommand(char* line) {
     } else {
       Serial1.println("OK,PULLOVER,ABORT");
       sonarDisableAll();
+    }
+    return;
+  }
+  if (strcmp(line, "GRADSTOP,ABORT") == 0) {
+    if (mode == MODE_GRADSTOP) {
+      gradStopAbortByPi();
+    } else {
+      Serial1.println("OK,GRADSTOP,ABORT");
     }
     return;
   }
@@ -1202,6 +1328,10 @@ void handleCommand(char* line) {
       Serial1.println("ERR,PULLOVER,ACTIVE");
       return;
     }
+    if (mode == MODE_GRADSTOP) {
+      Serial1.println("ERR,GRADSTOP,ACTIVE");
+      return;
+    }
     int side =
         (strcmp(line, "PULLOVER,LEFT") == 0) ? (int)PULL_LEFT : (int)PULL_RIGHT;
     if (!startPullover(side)) {
@@ -1209,6 +1339,65 @@ void handleCommand(char* line) {
       return;
     }
     Serial1.println(side == (int)PULL_LEFT ? "OK,PULLOVER,LEFT" : "OK,PULLOVER,RIGHT");
+    return;
+  }
+
+  if (strcmp(line, "GRADSTOP,CFG?") == 0) {
+    Serial1.print("OK,GRADSTOP,CFG,");
+    Serial1.println(gradStopDurationMs);
+    return;
+  }
+
+  if (strncmp(line, "GRADSTOP,SET,", 13) == 0) {
+    if (mode == MODE_GRADSTOP) {
+      Serial1.println("ERR,GRADSTOP,ACTIVE");
+      return;
+    }
+    char* keyText = line + 13;
+    char* valueText = strchr(keyText, ',');
+    if (!valueText) {
+      Serial1.println("ERR,GRADSTOP,SET_FORMAT");
+      return;
+    }
+    *valueText++ = '\0';
+    long value;
+    if (!parseLongStrict(valueText, value)) {
+      Serial1.println("ERR,GRADSTOP,SET_FORMAT");
+      return;
+    }
+    if (strcmp(keyText, "DURATION") == 0) {
+      if (value < 500 || value > 10000) {
+        Serial1.println("ERR,GRADSTOP,SET_RANGE");
+        return;
+      }
+      gradStopDurationMs = (uint32_t)value;
+    } else {
+      Serial1.println("ERR,GRADSTOP,SET_KEY");
+      return;
+    }
+    Serial1.print("OK,GRADSTOP,SET,");
+    Serial1.println(keyText);
+    return;
+  }
+
+  if (strcmp(line, "GRADSTOP") == 0) {
+    if (mode == MODE_OVERRIDE) {
+      Serial1.println("ERR,OVERRIDE_ACTIVE");
+      return;
+    }
+    if (mode == MODE_PULLOVER) {
+      Serial1.println("ERR,PULLOVER,ACTIVE");
+      return;
+    }
+    if (mode == MODE_GRADSTOP) {
+      Serial1.println("ERR,GRADSTOP,ACTIVE");
+      return;
+    }
+    if (!startGradStop()) {
+      Serial1.println("ERR,GRADSTOP,NOT_READY");
+      return;
+    }
+    Serial1.println("OK,GRADSTOP");
     return;
   }
 
@@ -1221,6 +1410,9 @@ void handleCommand(char* line) {
     }
     if (mode == MODE_PULLOVER) {
       cancelPullover();
+    }
+    if (mode == MODE_GRADSTOP) {
+      cancelGradStop();
     }
     enterManualDisarmed();
 
@@ -1237,6 +1429,10 @@ void handleCommand(char* line) {
     }
     if (mode == MODE_PULLOVER) {
       Serial1.println("ERR,PULLOVER,ACTIVE");
+      return;
+    }
+    if (mode == MODE_GRADSTOP) {
+      Serial1.println("ERR,GRADSTOP,ACTIVE");
       return;
     }
     if (!armed || !rcOK || !throttleIsNeutral()) {
@@ -1310,6 +1506,10 @@ void handleCommand(char* line) {
   if (strncmp(line, "DRIVE,", 6) == 0) {
     if (mode == MODE_PULLOVER) {
       Serial1.println("ERR,PULLOVER,ACTIVE");
+      return;
+    }
+    if (mode == MODE_GRADSTOP) {
+      Serial1.println("ERR,GRADSTOP,ACTIVE");
       return;
     }
     if (mode != MODE_AUTO || !armed || !rcOK) {
@@ -1420,6 +1620,10 @@ void handleUsbSonarCommand(char* line) {
       Serial.println("ERR,PULLOVER,ACTIVE");
       return;
     }
+    if (mode == MODE_GRADSTOP) {
+      Serial.println("ERR,GRADSTOP,ACTIVE");
+      return;
+    }
     sonarEnableAll();
     lastRangeTxMs = 0;
     if (strcmp(line, "SONAR,ON") == 0) {
@@ -1480,7 +1684,8 @@ void updateControl() {
   }
 
   // Pi loss during Pi-controlled modes causes a LATCHED stop.
-  if (mode == MODE_AUTO || mode == MODE_OVERRIDE || mode == MODE_PULLOVER) {
+  if (mode == MODE_AUTO || mode == MODE_OVERRIDE || mode == MODE_PULLOVER ||
+      mode == MODE_GRADSTOP) {
     if ((uint32_t)(nowMs - lastPiHeartbeatMs) > PI_HEARTBEAT_TIMEOUT_MS) {
       emergencyStop();
       Serial1.println("ERR,PI_TIMEOUT");
@@ -1490,6 +1695,11 @@ void updateControl() {
 
   if (mode == MODE_PULLOVER) {
     updatePullover();
+    return;
+  }
+
+  if (mode == MODE_GRADSTOP) {
+    updateGradStop();
     return;
   }
 

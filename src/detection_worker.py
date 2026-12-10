@@ -27,7 +27,9 @@ DETECTION_DEFAULTS: dict[str, Any] = {
     "none_resets_streak": True,
     "correct_resets_streak": True,
     "pullover_side": "RIGHT",
-    "auto_pullover_enable": True,
+    "emergency_mode": "GRADUAL_STOP",  # GRADUAL_STOP | PULLOVER
+    "gradual_stop_ms": 2500,
+    "auto_pullover_enable": True,  # master auto-emergency switch (both modes)
     "cooldown_ms": 15000,
     "disarm_after_pullover": False,
     "process_every_n": 2,
@@ -45,6 +47,7 @@ DETECTION_CLAMP = {
     "frame_width": (320, 1280),
     "frame_height": (240, 720),
     "jpeg_quality": (40, 85),
+    "gradual_stop_ms": (500, 10000),
 }
 
 
@@ -69,12 +72,13 @@ class DetectionWorker:
     def __init__(
         self,
         leds: StatusLeds,
-        on_pullover: Callable[[str], None],
+        on_emergency: Callable[[str, str], None],
         on_log: Callable[[str], None],
         model_dir: Path = DEFAULT_MODEL_DIR,
     ) -> None:
         self._leds = leds
-        self._on_pullover = on_pullover
+        # on_emergency(mode, side) — mode is GRADUAL_STOP | PULLOVER
+        self._on_emergency = on_emergency
         self._on_log = on_log
         self._model_dir = Path(model_dir)
         self._cfg = dict(DETECTION_DEFAULTS)
@@ -128,6 +132,10 @@ class DetectionWorker:
                 side = str(data["pullover_side"]).strip().upper()
                 if side in ("LEFT", "RIGHT"):
                     self._cfg["pullover_side"] = side
+            if "emergency_mode" in data:
+                em = str(data["emergency_mode"]).strip().upper()
+                if em in ("PULLOVER", "GRADUAL_STOP"):
+                    self._cfg["emergency_mode"] = em
             self._state["detection_cfg"] = dict(self._cfg)
             self._state["preview_enable"] = bool(self._cfg["preview_enable"])
             return dict(self._cfg)
@@ -307,16 +315,17 @@ class DetectionWorker:
                             )
                     if cool_ok:
                         side = str(cfg["pullover_side"])
+                        emode = str(cfg.get("emergency_mode") or "GRADUAL_STOP")
                         with self._lock:
                             self._pullover_busy = True
                             self._state["pullover_pending"] = True
                             self._state["wrong_streak"] = 0
                         self._leds.set_alert(True)
-                        self._on_log(f"OK,DETECTION,TRIGGER,{side}")
+                        self._on_log(f"OK,DETECTION,TRIGGER,{emode},{side}")
                         try:
-                            self._on_pullover(side)
+                            self._on_emergency(emode, side)
                         except Exception as exc:
-                            self._on_log(f"ERR,DETECTION,PULLOVER,{exc}")
+                            self._on_log(f"ERR,DETECTION,EMERGENCY,{exc}")
                             self.set_pullover_busy(False)
 
                 time.sleep(0.01)

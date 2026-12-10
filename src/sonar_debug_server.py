@@ -119,7 +119,7 @@ def _get_detection() -> DetectionWorker:
     if _detection is None:
         _detection = DetectionWorker(
             leds=_leds,
-            on_pullover=_auto_pullover,
+            on_emergency=_auto_emergency,
             on_log=_push_log,
         )
     return _detection
@@ -142,8 +142,9 @@ def _get_train() -> TrainCapture:
     return _train
 
 
-def _auto_pullover(side: str) -> None:
+def _auto_emergency(mode: str, side: str) -> None:
     """Called from detection thread when wrong streak hits threshold."""
+    mode_u = (mode or "GRADUAL_STOP").strip().upper()
     side_u = side.strip().upper()
     try:
         with _cmd_lock:
@@ -153,17 +154,27 @@ def _auto_pullover(side: str) -> None:
             except Exception:
                 pass
             _ensure_heartbeat()
-            if side_u == "LEFT":
-                msg = c.pullover_left()
+            if mode_u == "PULLOVER":
+                if side_u == "LEFT":
+                    msg = c.pullover_left()
+                else:
+                    msg = c.pullover_right()
+                waiter = _wait_auto_pullover_done
             else:
-                msg = c.pullover_right()
+                # Push duration before start if configured
+                try:
+                    ms = int(_get_detection().get_cfg().get("gradual_stop_ms", 2500))
+                    c.gradstop_set("DURATION", ms)
+                except Exception as exc:
+                    _push_log(f"WARN,GRADSTOP,SET,{exc}")
+                msg = c.gradstop()
+                waiter = _wait_auto_gradstop_done
         _push_log(msg)
-        # Wait for DONE/ERR in a short background waiter
         threading.Thread(
-            target=_wait_auto_pullover_done, args=(c,), daemon=True, name="pull-wait"
+            target=waiter, args=(c,), daemon=True, name="emerg-wait"
         ).start()
     except Exception as exc:
-        _push_log(f"ERR,AUTO_PULLOVER,{exc}")
+        _push_log(f"ERR,AUTO_EMERGENCY,{exc}")
         _get_detection().set_pullover_busy(False)
 
 
@@ -174,6 +185,19 @@ def _wait_auto_pullover_done(c: Rp2040Client) -> None:
         _push_log(line)
     except Exception as exc:
         _push_log(f"ERR,PULLOVER_WAIT,{exc}")
+    finally:
+        _get_detection().mark_pullover_done()
+
+
+def _wait_auto_gradstop_done(c: Rp2040Client) -> None:
+    try:
+        cfg = _get_detection().get_cfg()
+        # Allow ramp duration + margin
+        timeout_s = max(5.0, float(cfg.get("gradual_stop_ms", 2500)) / 1000.0 + 5.0)
+        line = c.wait_gradstop_done(timeout_s=timeout_s)
+        _push_log(line)
+    except Exception as exc:
+        _push_log(f"ERR,GRADSTOP_WAIT,{exc}")
     finally:
         _get_detection().mark_pullover_done()
 
@@ -245,10 +269,26 @@ def _on_line(line: str) -> None:
         return
 
     if line.startswith(
-        ("DONE,", "ERR,", "OK,PULLOVER", "OK,SONAR", "OK,DRIVE", "OK,AUTO", "OK,MANUAL", "OK,STOP", "OK,RESET")
+        (
+            "DONE,",
+            "ERR,",
+            "OK,PULLOVER",
+            "OK,GRADSTOP",
+            "OK,SONAR",
+            "OK,DRIVE",
+            "OK,AUTO",
+            "OK,MANUAL",
+            "OK,STOP",
+            "OK,RESET",
+        )
     ):
         _push_log(line)
-        if line.startswith("DONE,PULLOVER") or line.startswith("ERR,PULLOVER"):
+        if (
+            line.startswith("DONE,PULLOVER")
+            or line.startswith("ERR,PULLOVER")
+            or line.startswith("DONE,GRADSTOP")
+            or line.startswith("ERR,GRADSTOP")
+        ):
             try:
                 _get_detection().mark_pullover_done()
             except Exception:
@@ -652,12 +692,32 @@ PAGE = r"""<!DOCTYPE html>
   <div class="tab-panel" id="tab-detection">
     <div class="grid">
       <section class="panel full">
-        <h2>Detection / auto-pullover</h2>
+        <h2>Detection / auto-emergency</h2>
         <div class="row">
           <button type="button" id="btnDetArm2" class="ok">Arm detection</button>
           <button type="button" id="btnDetDisarm2" class="bad">Disarm</button>
+          <button type="button" id="btnGradStop" class="accent">GRADSTOP (test)</button>
+          <button type="button" id="btnGradStopAbort" class="bad">GRADSTOP abort</button>
         </div>
-        <p class="hint">Green = ready · Yellow = armed · Red = wrong/pullover. Consecutive <code>wrong</code> fires pullover. Do not run live_arrow_* while this owns the LEDs.</p>
+        <p class="hint">Green = ready · Yellow = armed · Red = wrong/emergency. Consecutive <code>wrong</code> runs the selected emergency action (default: gradual stop). GRADSTOP ends with latched STOP — use RESET. Do not run live_arrow_* while this owns the LEDs.</p>
+        <div class="row">
+          <label class="cap" style="min-width:11rem;flex:0">Emergency action
+            <select id="detEmergMode" style="background:#12171c;color:var(--ink);border:1px solid var(--line);padding:.35rem">
+              <option value="GRADUAL_STOP" selected>Gradual stop</option>
+              <option value="PULLOVER">Pullover</option>
+            </select>
+          </label>
+          <label class="cap" id="detSideWrap" style="min-width:7rem;flex:0">Side
+            <select id="detSide" style="background:#12171c;color:var(--ink);border:1px solid var(--line);padding:.35rem">
+              <option value="RIGHT" selected>RIGHT</option>
+              <option value="LEFT">LEFT</option>
+            </select>
+          </label>
+          <label class="cap" id="detGradWrap">Ramp duration
+            <input type="range" id="detGradMs" min="500" max="10000" step="100" value="2500"/>
+            <span class="capnum"><span id="detGradMsN">2500</span> ms</span>
+          </label>
+        </div>
         <div class="row">
           <label class="cap">Wrong streak N
             <input type="range" id="detStreak" min="2" max="30" value="5"/>
@@ -681,17 +741,11 @@ PAGE = r"""<!DOCTYPE html>
           </label>
         </div>
         <div class="row">
-          <label class="chk"><input type="checkbox" id="detAuto" checked/> Auto-pullover</label>
+          <label class="chk"><input type="checkbox" id="detAuto" checked/> Auto emergency</label>
           <label class="chk"><input type="checkbox" id="detPreview" checked/> Preview</label>
           <label class="chk"><input type="checkbox" id="detNoneReset" checked/> none resets streak</label>
           <label class="chk"><input type="checkbox" id="detCorrectReset" checked/> correct resets streak</label>
-          <label class="chk"><input type="checkbox" id="detDisarmAfter"/> Disarm after pullover</label>
-          <label class="cap" style="min-width:7rem;flex:0">Side
-            <select id="detSide" style="background:#12171c;color:var(--ink);border:1px solid var(--line);padding:.35rem">
-              <option value="RIGHT" selected>RIGHT</option>
-              <option value="LEFT">LEFT</option>
-            </select>
-          </label>
+          <label class="chk"><input type="checkbox" id="detDisarmAfter"/> Disarm after emergency</label>
         </div>
         <div class="row">
           <button type="button" id="btnDetCfg" class="accent">Apply detection cfg</button>
@@ -1011,12 +1065,23 @@ function syncDetCfg(c) {
   set("detCool", "detCoolN", c.cooldown_ms);
   set("detEvery", "detEveryN", c.process_every_n);
   set("detJpeg", "detJpegN", c.jpeg_quality);
+  set("detGradMs", "detGradMsN", c.gradual_stop_ms);
+  if (skip !== "detEmergMode" && c.emergency_mode) $("detEmergMode").value = c.emergency_mode;
   if (skip !== "detSide" && c.pullover_side) $("detSide").value = c.pullover_side;
   if (skip !== "detAuto") $("detAuto").checked = !!c.auto_pullover_enable;
   if (skip !== "detPreview") $("detPreview").checked = !!c.preview_enable;
   if (skip !== "detNoneReset") $("detNoneReset").checked = !!c.none_resets_streak;
   if (skip !== "detCorrectReset") $("detCorrectReset").checked = !!c.correct_resets_streak;
   if (skip !== "detDisarmAfter") $("detDisarmAfter").checked = !!c.disarm_after_pullover;
+  syncEmergModeUi();
+}
+
+function syncEmergModeUi() {
+  const grad = $("detEmergMode").value === "GRADUAL_STOP";
+  const sideWrap = $("detSideWrap");
+  const gradWrap = $("detGradWrap");
+  if (sideWrap) sideWrap.style.display = grad ? "none" : "";
+  if (gradWrap) gradWrap.style.display = grad ? "" : "none";
 }
 
 async function api(path, opts={}) {
@@ -1119,6 +1184,9 @@ $("detConf").oninput = () => { $("detConfN").textContent = (+$("detConf").value/
 $("detCool").oninput = () => { $("detCoolN").textContent = $("detCool").value; };
 $("detEvery").oninput = () => { $("detEveryN").textContent = $("detEvery").value; };
 $("detJpeg").oninput = () => { $("detJpegN").textContent = $("detJpeg").value; };
+$("detGradMs").oninput = () => { $("detGradMsN").textContent = $("detGradMs").value; };
+$("detEmergMode").onchange = syncEmergModeUi;
+syncEmergModeUi();
 
 $("btnDetCfg").onclick = () => post("/api/detection/cfg", {
   wrong_streak_n: +$("detStreak").value,
@@ -1126,6 +1194,8 @@ $("btnDetCfg").onclick = () => post("/api/detection/cfg", {
   cooldown_ms: +$("detCool").value,
   process_every_n: +$("detEvery").value,
   jpeg_quality: +$("detJpeg").value,
+  gradual_stop_ms: +$("detGradMs").value,
+  emergency_mode: $("detEmergMode").value,
   pullover_side: $("detSide").value,
   auto_pullover_enable: $("detAuto").checked,
   preview_enable: $("detPreview").checked,
@@ -1133,6 +1203,8 @@ $("btnDetCfg").onclick = () => post("/api/detection/cfg", {
   correct_resets_streak: $("detCorrectReset").checked,
   disarm_after_pullover: $("detDisarmAfter").checked,
 });
+$("btnGradStop").onclick = () => post("/api/gradstop");
+$("btnGradStopAbort").onclick = () => post("/api/gradstop/abort");
 
 function updateTrainEst() {
   const n = Math.round((+$("trainDur").value) * (+$("trainFps").value));
@@ -1556,7 +1628,53 @@ def api_detection_cfg():
     try:
         data = request.get_json(force=True, silent=True) or {}
         cfg = _get_detection().update_cfg(data)
-        _push_log(f"OK,DETECTION,CFG,streak={cfg['wrong_streak_n']},side={cfg['pullover_side']}")
+        # Push GRADSTOP duration to RP2040 when configured
+        try:
+            with _cmd_lock:
+                c = _get_client()
+                c.gradstop_set("DURATION", int(cfg.get("gradual_stop_ms", 2500)))
+        except Exception as exc:
+            _push_log(f"WARN,GRADSTOP,SET,{exc}")
+        _push_log(
+            f"OK,DETECTION,CFG,mode={cfg.get('emergency_mode')},"
+            f"streak={cfg['wrong_streak_n']},side={cfg['pullover_side']},"
+            f"grad_ms={cfg.get('gradual_stop_ms')}"
+        )
+        return jsonify(_snapshot())
+    except Exception as exc:
+        return _err(exc)
+
+
+@app.post("/api/gradstop")
+def api_gradstop():
+    try:
+        with _cmd_lock:
+            c = _get_client()
+            try:
+                c.sonar_off()
+            except Exception:
+                pass
+            _ensure_heartbeat()
+            try:
+                ms = int(_get_detection().get_cfg().get("gradual_stop_ms", 2500))
+                c.gradstop_set("DURATION", ms)
+            except Exception as exc:
+                _push_log(f"WARN,GRADSTOP,SET,{exc}")
+            msg = c.gradstop()
+        _push_log(msg)
+        return jsonify(_snapshot())
+    except Exception as exc:
+        return _err(exc)
+
+
+@app.post("/api/gradstop/abort")
+def api_gradstop_abort():
+    try:
+        with _cmd_lock:
+            c = _get_client()
+            msg = c.gradstop_abort()
+        _push_log(msg)
+        _get_detection().set_pullover_busy(False)
         return jsonify(_snapshot())
     except Exception as exc:
         return _err(exc)

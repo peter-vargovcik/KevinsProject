@@ -256,13 +256,7 @@ class TrainCapture:
         return {"path": str(path), "class_name": class_name, "counts": self.counts()}
 
     def clear_class(self, class_name: str) -> dict[str, int]:
-        matched = None
-        for c in TRAIN_CLASSES:
-            if c.lower() == class_name.strip().lower():
-                matched = c
-                break
-        if matched is None:
-            raise ValueError(f"class_name must be one of {TRAIN_CLASSES}")
+        matched = self.resolve_class(class_name)
         d = self._data_dir / matched
         if d.is_dir():
             shutil.rmtree(d)
@@ -278,6 +272,30 @@ class TrainCapture:
             (self._data_dir / c).mkdir(parents=True, exist_ok=True)
         self._on_log("OK,TRAIN,CLEAR,ALL")
         return self.counts()
+
+    def resolve_class(self, class_name: str) -> str:
+        for c in TRAIN_CLASSES:
+            if c.lower() == class_name.strip().lower():
+                return c
+        raise ValueError(f"class_name must be one of {TRAIN_CLASSES}")
+
+    def class_zip_bytes(self, class_name: str) -> bytes:
+        """Zip images for one class (folder name = class for Teachable Machine upload)."""
+        matched = self.resolve_class(class_name)
+        d = self._data_dir / matched
+        files = []
+        if d.is_dir():
+            files = sorted(
+                p for p in d.iterdir() if p.suffix.lower() in (".jpg", ".jpeg")
+            )
+        if not files:
+            raise RuntimeError(f"No images for class {matched}")
+        buf = BytesIO()
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for p in files:
+                # Flat names inside zip so TM "upload folder" still works after unzip
+                zf.write(p, arcname=f"{matched}/{p.name}")
+        return buf.getvalue()
 
     def dataset_zip_bytes(self) -> bytes:
         counts = self.counts()

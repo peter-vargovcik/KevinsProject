@@ -275,7 +275,7 @@ Browser: `http://192.168.1.152:8088/`
 - Pullover params (SIDE/BAND/FRONT/CREEP/STEER/STABLE/TIMEOUT) via `PULLOVER,SET` / `CFG?`
 - **Detection arm** → CSI + quantized TFLite; consecutive `wrong` → auto-pullover
 - Armed-only MJPEG preview (`/api/detection/mjpeg`)
-- **Train tab** → CSI live preview + configurable burst capture → download dataset zip → Teachable Machine on laptop → upload quantized TFLite zip back to Pi (`/api/train/...`)
+- **Train tab** → CSI live preview + configurable burst capture → **Download frwrd/rvrs/Contrl** (or all) → Teachable Machine on laptop → **Upload model to Pi** (`/api/train/dataset/<class>.zip`, `/api/train/model/upload`)
 - Virtual joystick (Pi control ON → AUTO + capped DRIVE pulses)
 - Throttle caps default **25%**; joystick pulse ms
 - STOP / RESET / MANUAL / **Power off Pi** (confirm → `sudo shutdown -h now`)

@@ -742,17 +742,22 @@ PAGE = r"""<!DOCTYPE html>
         <div class="counts" id="trainCounts">
           <span>frwrd: 0</span><span>rvrs: 0</span><span>Contrl: 0</span>
         </div>
+        <div class="row" id="trainClassDownloads">
+          <a href="/api/train/dataset/frwrd.zip" download="frwrd.zip"><button type="button">Download frwrd</button></a>
+          <a href="/api/train/dataset/rvrs.zip" download="rvrs.zip"><button type="button">Download rvrs</button></a>
+          <a href="/api/train/dataset/Contrl.zip" download="Contrl.zip"><button type="button">Download Contrl</button></a>
+          <a href="/api/train/dataset.zip" download="train_dataset.zip"><button type="button" class="accent">Download all classes</button></a>
+        </div>
         <div class="row">
           <button type="button" id="btnTrainClearClass">Clear class</button>
           <button type="button" id="btnTrainClearAll" class="bad">Clear all images</button>
-          <a id="btnTrainZip" href="/api/train/dataset.zip"><button type="button">Download dataset zip</button></a>
         </div>
         <img id="trainPreviewImg" class="preview" alt="train CSI preview" src=""/>
-        <h2 style="margin-top:1rem">Deploy model</h2>
-        <p class="hint">Upload the Teachable Machine <b>Tensorflow Lite → Quantized</b> zip. Installs <code>model.tflite</code> + <code>labels.txt</code>, backs up the previous model, and disarms detection so the next Arm reloads.</p>
+        <h2 style="margin-top:1rem">Upload model to Pi</h2>
+        <p class="hint">After training on the laptop, export Teachable Machine <b>Tensorflow Lite → Quantized</b>, then send that zip here. Installs <code>model.tflite</code> + <code>labels.txt</code>, backs up the previous model, and disarms detection so the next Arm reloads.</p>
         <div class="row">
           <input type="file" id="trainModelFile" accept=".zip,application/zip"/>
-          <button type="button" id="btnTrainUpload" class="ok">Upload model zip</button>
+          <button type="button" id="btnTrainUpload" class="ok">Upload model to Pi</button>
         </div>
         <p class="hint" id="trainModelStatus">Model: —</p>
       </section>
@@ -766,19 +771,19 @@ PAGE = r"""<!DOCTYPE html>
             <li>Set <b>Class</b> to <code>frwrd</code> (correct arrow), <code>rvrs</code> (wrong-way), or <code>Contrl</code> (empty / no arrow).</li>
             <li>Adjust <b>Duration</b>, <b>Rate (fps)</b>, and <b>JPEG quality</b>, then <b>Apply burst cfg</b>.</li>
             <li>Press <b>Record burst</b>. During the burst, slightly vary distance and angle. Use <b>Stop burst</b> to end early, or <b>Capture 1 frame</b> for extras.</li>
-            <li>Repeat for all three classes. Check the counts, then <b>Download dataset zip</b> (folders <code>frwrd/</code>, <code>rvrs/</code>, <code>Contrl/</code>).</li>
+            <li>Repeat for all three classes. Check the counts, then use <b>Download frwrd / rvrs / Contrl</b> (or <b>Download all classes</b>) to get the images onto the laptop.</li>
           </ol>
           <h3>B. Upload + train in Teachable Machine (laptop)</h3>
           <ol>
             <li>On the laptop open <a href="https://teachablemachine.withgoogle.com/train/image" target="_blank" rel="noopener">teachablemachine.withgoogle.com/train/image</a> (Image project).</li>
             <li>Create <b>exactly</b> three classes named <code>frwrd</code>, <code>rvrs</code>, and <code>Contrl</code> (spelling matters).</li>
-            <li>For each class: <b>Upload</b> → choose that folder from the unzipped dataset. Do <b>not</b> use the laptop webcam.</li>
+            <li>Unzip each class download (or the all-classes zip). For each TM class: <b>Upload</b> → choose that folder. Do <b>not</b> use the laptop webcam.</li>
             <li>Click <b>Train Model</b>. Optionally check Preview with a few held-out looks.</li>
             <li>Export Model → <b>Tensorflow Lite</b> → <b>Quantized</b> → Download the zip.</li>
           </ol>
           <h3>C. Deploy back to the Pi</h3>
           <ol>
-            <li>On this tab: choose the downloaded zip → <b>Upload model zip</b>.</li>
+            <li>On this tab: choose the TM zip → <b>Upload model to Pi</b>.</li>
             <li>The Pi backs up the previous model under <code>models/teachable/archives/upload_…/</code> and installs the new files.</li>
             <li>Go to the <b>Detection</b> tab → <b>Arm detection</b>. Confirm predictions. Wrong-way should drive the auto-pullover path as before.</li>
             <li>If you rename classes, update label mapping in <code>detection_worker.py</code> (<code>normalize_status</code>). Unknown labels fall through to <code>none</code> (warned below after upload).</li>
@@ -1669,6 +1674,23 @@ def api_train_dataset_zip():
             mimetype="application/zip",
             headers={
                 "Content-Disposition": "attachment; filename=train_dataset.zip",
+            },
+        )
+    except Exception as exc:
+        return _err(exc)
+
+
+@app.get("/api/train/dataset/<class_name>.zip")
+def api_train_class_zip(class_name: str):
+    try:
+        tr = _get_train()
+        safe = tr.resolve_class(class_name)
+        raw = tr.class_zip_bytes(safe)
+        return Response(
+            raw,
+            mimetype="application/zip",
+            headers={
+                "Content-Disposition": f'attachment; filename="{safe}.zip"',
             },
         )
     except Exception as exc:

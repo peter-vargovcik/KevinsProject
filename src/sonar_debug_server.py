@@ -496,19 +496,76 @@ PAGE = r"""<!DOCTYPE html>
     background: #12171c;
   }
   .radio-group {
-    display: flex; flex-wrap: wrap; gap: .65rem 1.1rem;
-    align-items: center;
-    margin: .35rem 0 .55rem;
-    padding: .55rem .7rem;
+    display: flex; flex-wrap: wrap; gap: .55rem;
+    align-items: stretch;
+    margin: .2rem 0 .75rem;
+    padding: .7rem .75rem;
     border: 1px solid var(--line);
-    background: #12171c;
+    background: linear-gradient(180deg, #1a2229 0%, #12171c 100%);
   }
   .radio-group .rg-label {
-    color: var(--muted); font-size: .72rem; letter-spacing: .04em;
-    text-transform: uppercase; width: 100%; margin: 0;
+    color: var(--accent);
+    font-size: .78rem;
+    letter-spacing: .08em;
+    text-transform: uppercase;
+    font-weight: 700;
+    width: 100%;
+    margin: 0 0 .15rem;
   }
-  .radio-group label.chk {
-    margin: 0; font-weight: 600;
+  .radio-group .rg-options {
+    display: flex; flex-wrap: wrap; gap: .5rem;
+    width: 100%;
+  }
+  .radio-group label.rg-btn {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: .45rem;
+    flex: 1 1 10rem;
+    min-height: 2.6rem;
+    margin: 0;
+    padding: .55rem 1rem;
+    border: 1px solid var(--line);
+    border-radius: 2px;
+    background: #0e1318;
+    color: var(--muted);
+    font-size: .95rem;
+    font-weight: 700;
+    letter-spacing: .02em;
+    cursor: pointer;
+    user-select: none;
+    transition: border-color .12s ease, color .12s ease, background .12s ease, box-shadow .12s ease;
+  }
+  .radio-group label.rg-btn:hover {
+    border-color: var(--accent);
+    color: var(--ink);
+  }
+  .radio-group label.rg-btn input {
+    position: absolute;
+    opacity: 0;
+    pointer-events: none;
+  }
+  .radio-group label.rg-btn:has(input:checked) {
+    border-color: var(--accent);
+    color: var(--accent);
+    background: #241c10;
+    box-shadow: inset 0 0 0 1px rgba(196, 163, 90, 0.35), 0 0 0 1px rgba(196, 163, 90, 0.15);
+  }
+  .radio-group label.rg-btn:has(input:focus-visible) {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+  .radio-group label.rg-btn .rg-mark {
+    width: .7rem; height: .7rem;
+    border-radius: 50%;
+    border: 2px solid currentColor;
+    flex: 0 0 auto;
+    box-sizing: border-box;
+  }
+  .radio-group label.rg-btn:has(input:checked) .rg-mark {
+    background: var(--accent);
+    box-shadow: inset 0 0 0 2px #241c10;
   }
   .grid {
     display: grid;
@@ -710,8 +767,18 @@ PAGE = r"""<!DOCTYPE html>
         <h2>Detection / auto-emergency</h2>
         <div class="radio-group" role="radiogroup" aria-label="Emergency action">
           <div class="rg-label">Emergency action</div>
-          <label class="chk"><input type="radio" name="detEmergMode" id="detEmergGrad" value="GRADUAL_STOP" checked/> Gradual stop</label>
-          <label class="chk"><input type="radio" name="detEmergMode" id="detEmergPull" value="PULLOVER"/> Pullover</label>
+          <div class="rg-options">
+            <label class="rg-btn" for="detEmergGrad">
+              <input type="radio" name="detEmergMode" id="detEmergGrad" value="GRADUAL_STOP" checked/>
+              <span class="rg-mark" aria-hidden="true"></span>
+              <span>Gradual stop</span>
+            </label>
+            <label class="rg-btn" for="detEmergPull">
+              <input type="radio" name="detEmergMode" id="detEmergPull" value="PULLOVER"/>
+              <span class="rg-mark" aria-hidden="true"></span>
+              <span>Pullover</span>
+            </label>
+          </div>
         </div>
         <div class="row">
           <button type="button" id="btnDetArm2" class="ok">Arm detection</button>

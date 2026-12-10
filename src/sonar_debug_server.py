@@ -495,6 +495,21 @@ PAGE = r"""<!DOCTYPE html>
     padding: .25rem .55rem;
     background: #12171c;
   }
+  .radio-group {
+    display: flex; flex-wrap: wrap; gap: .65rem 1.1rem;
+    align-items: center;
+    margin: .35rem 0 .55rem;
+    padding: .55rem .7rem;
+    border: 1px solid var(--line);
+    background: #12171c;
+  }
+  .radio-group .rg-label {
+    color: var(--muted); font-size: .72rem; letter-spacing: .04em;
+    text-transform: uppercase; width: 100%; margin: 0;
+  }
+  .radio-group label.chk {
+    margin: 0; font-weight: 600;
+  }
   .grid {
     display: grid;
     gap: 1rem;
@@ -693,20 +708,19 @@ PAGE = r"""<!DOCTYPE html>
     <div class="grid">
       <section class="panel full">
         <h2>Detection / auto-emergency</h2>
+        <div class="radio-group" role="radiogroup" aria-label="Emergency action">
+          <div class="rg-label">Emergency action</div>
+          <label class="chk"><input type="radio" name="detEmergMode" id="detEmergGrad" value="GRADUAL_STOP" checked/> Gradual stop</label>
+          <label class="chk"><input type="radio" name="detEmergMode" id="detEmergPull" value="PULLOVER"/> Pullover</label>
+        </div>
         <div class="row">
           <button type="button" id="btnDetArm2" class="ok">Arm detection</button>
           <button type="button" id="btnDetDisarm2" class="bad">Disarm</button>
-          <button type="button" id="btnGradStop" class="accent">GRADSTOP (test)</button>
-          <button type="button" id="btnGradStopAbort" class="bad">GRADSTOP abort</button>
+          <button type="button" id="btnEmergTest" class="accent">Gradual stop (test)</button>
+          <button type="button" id="btnEmergAbort" class="bad">Gradual stop abort</button>
         </div>
-        <p class="hint">Green = ready · Yellow = armed · Red = wrong/emergency. Consecutive <code>wrong</code> runs the selected emergency action (default: gradual stop). GRADSTOP ends with latched STOP — use RESET. Do not run live_arrow_* while this owns the LEDs.</p>
+        <p class="hint">Green = ready · Yellow = armed · Red = wrong/emergency. Consecutive <code>wrong</code> runs the selected emergency action (default: gradual stop). Gradual stop ends with latched STOP — use RESET. Do not run live_arrow_* while this owns the LEDs.</p>
         <div class="row">
-          <label class="cap" style="min-width:11rem;flex:0">Emergency action
-            <select id="detEmergMode" style="background:#12171c;color:var(--ink);border:1px solid var(--line);padding:.35rem">
-              <option value="GRADUAL_STOP" selected>Gradual stop</option>
-              <option value="PULLOVER">Pullover</option>
-            </select>
-          </label>
           <label class="cap" id="detSideWrap" style="min-width:7rem;flex:0">Side
             <select id="detSide" style="background:#12171c;color:var(--ink);border:1px solid var(--line);padding:.35rem">
               <option value="RIGHT" selected>RIGHT</option>
@@ -1066,7 +1080,11 @@ function syncDetCfg(c) {
   set("detEvery", "detEveryN", c.process_every_n);
   set("detJpeg", "detJpegN", c.jpeg_quality);
   set("detGradMs", "detGradMsN", c.gradual_stop_ms);
-  if (skip !== "detEmergMode" && c.emergency_mode) $("detEmergMode").value = c.emergency_mode;
+  if (c.emergency_mode && skip !== "detEmergGrad" && skip !== "detEmergPull") {
+    const grad = c.emergency_mode === "GRADUAL_STOP";
+    $("detEmergGrad").checked = grad;
+    $("detEmergPull").checked = !grad;
+  }
   if (skip !== "detSide" && c.pullover_side) $("detSide").value = c.pullover_side;
   if (skip !== "detAuto") $("detAuto").checked = !!c.auto_pullover_enable;
   if (skip !== "detPreview") $("detPreview").checked = !!c.preview_enable;
@@ -1076,12 +1094,20 @@ function syncDetCfg(c) {
   syncEmergModeUi();
 }
 
+function getEmergMode() {
+  const checked = document.querySelector('input[name="detEmergMode"]:checked');
+  return checked ? checked.value : "GRADUAL_STOP";
+}
+
 function syncEmergModeUi() {
-  const grad = $("detEmergMode").value === "GRADUAL_STOP";
+  const grad = getEmergMode() === "GRADUAL_STOP";
   const sideWrap = $("detSideWrap");
   const gradWrap = $("detGradWrap");
   if (sideWrap) sideWrap.style.display = grad ? "none" : "";
   if (gradWrap) gradWrap.style.display = grad ? "" : "none";
+  const name = grad ? "Gradual stop" : "Pullover";
+  $("btnEmergTest").textContent = name + " (test)";
+  $("btnEmergAbort").textContent = name + " abort";
 }
 
 async function api(path, opts={}) {
@@ -1185,7 +1211,9 @@ $("detCool").oninput = () => { $("detCoolN").textContent = $("detCool").value; }
 $("detEvery").oninput = () => { $("detEveryN").textContent = $("detEvery").value; };
 $("detJpeg").oninput = () => { $("detJpegN").textContent = $("detJpeg").value; };
 $("detGradMs").oninput = () => { $("detGradMsN").textContent = $("detGradMs").value; };
-$("detEmergMode").onchange = syncEmergModeUi;
+document.querySelectorAll('input[name="detEmergMode"]').forEach(r => {
+  r.onchange = syncEmergModeUi;
+});
 syncEmergModeUi();
 
 $("btnDetCfg").onclick = () => post("/api/detection/cfg", {
@@ -1195,7 +1223,7 @@ $("btnDetCfg").onclick = () => post("/api/detection/cfg", {
   process_every_n: +$("detEvery").value,
   jpeg_quality: +$("detJpeg").value,
   gradual_stop_ms: +$("detGradMs").value,
-  emergency_mode: $("detEmergMode").value,
+  emergency_mode: getEmergMode(),
   pullover_side: $("detSide").value,
   auto_pullover_enable: $("detAuto").checked,
   preview_enable: $("detPreview").checked,
@@ -1203,8 +1231,18 @@ $("btnDetCfg").onclick = () => post("/api/detection/cfg", {
   correct_resets_streak: $("detCorrectReset").checked,
   disarm_after_pullover: $("detDisarmAfter").checked,
 });
-$("btnGradStop").onclick = () => post("/api/gradstop");
-$("btnGradStopAbort").onclick = () => post("/api/gradstop/abort");
+$("btnEmergTest").onclick = () => {
+  if (getEmergMode() === "PULLOVER") {
+    return post("/api/pullover/" + ($("detSide").value === "LEFT" ? "left" : "right"));
+  }
+  return post("/api/gradstop");
+};
+$("btnEmergAbort").onclick = () => {
+  if (getEmergMode() === "PULLOVER") {
+    return post("/api/pullover/abort");
+  }
+  return post("/api/gradstop/abort");
+};
 
 function updateTrainEst() {
   const n = Math.round((+$("trainDur").value) * (+$("trainFps").value));

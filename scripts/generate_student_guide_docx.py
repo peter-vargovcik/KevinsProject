@@ -112,7 +112,7 @@ def save_diagrams() -> dict[str, Path]:
     _box(
         d,
         (180, 200, 820, 300),
-        "URL: http://172.31.42.139:8088/   ·   Green LED = ready",
+        "URL: http://kevin-car.local:8088/   ·   Green LED = ready",
         (232, 245, 233),
         (46, 125, 50),
         font,
@@ -369,7 +369,7 @@ def build():
         doc,
         "At school you usually cannot use the home Wi‑Fi. We use a phone hotspot. "
         "The Pi already knows SSID Galaxy A20eFF3F and prefers it on boot. "
-        "Its fixed hotspot address is 172.31.42.139.",
+        "Open the dashboard at http://kevin-car.local:8088/ (hostname works even if the hotspot IP changes).",
     )
     add_fig(doc, diagrams["connect"], "Figure 2. Connection steps for a classroom demo.")
 
@@ -380,7 +380,7 @@ def build():
             "Turn on the phone hotspot before powering the Pi.",
             "Power the Pi (USB‑C). Wait ~30–60 s. Green LED should light when console + UART are ready.",
             "On the presenter laptop/phone: join the same hotspot.",
-            "Open a browser to http://172.31.42.139:8088/",
+            "Open a browser to http://kevin-car.local:8088/",
             "If the page does not load: check red LED (blinking = no Wi‑Fi). Confirm hotspot password and that the Pi appears in the phone’s client list.",
             "When finished: use Power off Pi in the header (confirm dialog) — safer than yanking power.",
         ],
@@ -389,8 +389,8 @@ def build():
     add_h(doc, "Home / development network", level=2)
     add_p(
         doc,
-        "At home the Pi may use Wi‑Fi eir63498627_2GEXT / 5GEXT with address 192.168.1.152. "
-        "Dashboard: http://192.168.1.152:8088/. Boot chooser: hotspot first if visible, otherwise home.",
+        "At home the Pi may use Wi‑Fi eir63498627_2GEXT / 5GEXT (often 192.168.1.152). "
+        "Dashboard: http://kevin-car.local:8088/. Boot chooser: hotspot first if visible, otherwise home.",
     )
 
     add_h(doc, "5. LED meanings")

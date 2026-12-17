@@ -285,7 +285,7 @@ def diagram_connect_school() -> Drawing:
         20,
         280,
         50,
-        "URL: http://172.31.42.139:8088/  Green LED = ready",
+        "URL: http://kevin-car.local:8088/  Green LED = ready",
         fill=colors.HexColor("#e8f5e9"),
         edge=OK,
     )
@@ -417,7 +417,7 @@ def build():
         Paragraph(
             "At school you usually cannot use the home Wi‑Fi. We use a <b>phone hotspot</b>. "
             "The Pi already knows SSID <b>Galaxy A20eFF3F</b> and prefers it on boot. "
-            "Its fixed hotspot address is <b>172.31.42.139</b>.",
+            "Open the dashboard at <b>http://kevin-car.local:8088/</b> (hostname works even if the hotspot IP changes).",
             st["body"],
         )
     )
@@ -431,7 +431,7 @@ def build():
                 "Turn on the phone hotspot <b>before</b> powering the Pi.",
                 "Power the Pi (USB‑C). Wait ~30–60 s. Green LED should light when the console + UART are ready.",
                 "On the presenter laptop/phone: join the <b>same</b> hotspot.",
-                "Open a browser to <font face='Courier'>http://172.31.42.139:8088/</font>",
+                "Open a browser to <font face='Courier'>http://kevin-car.local:8088/</font>",
                 "If the page does not load: check red LED (blinking = no Wi‑Fi). Confirm hotspot password and that the Pi appears in the phone’s client list.",
                 "When finished: use <b>Power off Pi</b> in the header (confirm dialog) — safer than yanking power.",
             ],
@@ -443,8 +443,8 @@ def build():
     story.append(
         Paragraph(
             "At home the Pi may use Wi‑Fi <font face='Courier'>eir63498627_2GEXT</font> / "
-            "<font face='Courier'>5GEXT</font> with address <b>192.168.1.152</b>. "
-            "Dashboard: <font face='Courier'>http://192.168.1.152:8088/</font>. "
+            "<font face='Courier'>5GEXT</font> (home address often <b>192.168.1.152</b>). "
+            "Dashboard: <font face='Courier'>http://kevin-car.local:8088/</font>. "
             "Boot chooser: hotspot first if visible, otherwise home.",
             st["body"],
         )

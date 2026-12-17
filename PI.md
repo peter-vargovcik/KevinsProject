@@ -6,24 +6,25 @@ Full session notes: see [CONTEXT.md](CONTEXT.md).
 | Item | Value |
 |------|--------|
 | Board | **Raspberry Pi 4 Model B** |
-| Host | `192.168.1.152` (static Wi‑Fi) |
+| Host | `kevin-car.local` (mDNS) · home Wi‑Fi also `192.168.1.152` (static) |
 | User | `pi` |
 | Project | `/home/pi/KevinsProject` |
 | Venv | `~/arrow-env` |
 | Camera | OV5647 CSI (ribbon) |
 | LEDs | green BCM21, yellow BCM16, red BCM20 |
-| Debug stream | http://192.168.1.152:8080/ (main) / :8081 (test) |
+| Debug stream | http://kevin-car.local:8080/ (main) / :8081 (test) |
 | SSH key (laptop) | `%USERPROFILE%\.ssh\id_ed25519_pi` |
 
 Gateway / DNS: `192.168.1.254`  
 Wi‑Fi profile: `eir63498627_5GEXT` (NetworkManager, IPv4 manual)  
 Demo hotspot (preferred on boot): SSID `Galaxy A20eFF3F` — PSK only in `scripts/pi/wifi-chooser.env` on the Pi (gitignored)  
-Hotspot fixed IP: **`172.31.42.139`** (gateway `172.31.42.38`) — dashboard http://172.31.42.139:8088/
+Demo hotspot: DHCP (phone assigns the address). Prefer dashboard **http://kevin-car.local:8088/** (Avahi mDNS) — works when the hotspot subnet changes.
 
 ## SSH from this laptop
 
 ```powershell
-ssh -i $env:USERPROFILE\.ssh\id_ed25519_pi -o IdentitiesOnly=yes pi@192.168.1.152
+ssh -i $env:USERPROFILE\.ssh\id_ed25519_pi -o IdentitiesOnly=yes pi@kevin-car.local
+# home fallback: pi@192.168.1.152
 ```
 
 ## Deploy from laptop

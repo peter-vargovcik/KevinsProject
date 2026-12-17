@@ -1,6 +1,6 @@
 # Pi commands
 
-Host: `pi@192.168.1.152` (home) · `pi@172.31.42.139` (Galaxy hotspot, fixed)
+Host: `pi@kevin-car.local` (mDNS, preferred) · home fallback `pi@192.168.1.152` · Galaxy hotspot uses DHCP (no fixed IP)
 
 Student guides (diagrams + dashboard + connection):
 - [docs/Student_Project_Guide.pdf](docs/Student_Project_Guide.pdf) — `python scripts/generate_student_guide_pdf.py`
@@ -22,7 +22,7 @@ Preview (if streaming): http://192.168.1.152:8080/
 ## Connect (from WSL)
 
 ```
-ssh -i /mnt/c/Users/peter/.ssh/id_ed25519_pi -o IdentitiesOnly=yes pi@192.168.1.152
+ssh -i /mnt/c/Users/peter/.ssh/id_ed25519_pi -o IdentitiesOnly=yes pi@kevin-car.local
 ```
 
 Then on the Pi:
@@ -37,7 +37,7 @@ source ~/arrow-env/bin/activate
 ## Heartbeat / status
 
 ```
-ping 192.168.1.152
+ping kevin-car.local
 ```
 
 On the Pi after SSH:
@@ -268,7 +268,7 @@ python src/test_pullover.py left
 
 ### RC test console (Flask Wi‑Fi UI)
 
-Browser: `http://192.168.1.152:8088/`
+Browser: `http://kevin-car.local:8088/` (home fallback `http://192.168.1.152:8088/`)
 
 - Live STATUS + sonar gauges (`SONAR,ON` / `OFF`)
 - Pull-over LEFT / RIGHT / ABORT

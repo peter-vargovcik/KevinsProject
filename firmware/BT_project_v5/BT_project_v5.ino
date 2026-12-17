@@ -41,6 +41,10 @@
 //   GRADSTOP,ABORT
 //   GRADSTOP,CFG?
 //   GRADSTOP,SET,DURATION,2500
+//   INDICATOR,LEFT|RIGHT|HAZARD|OFF
+//   INDICATOR,?
+//   INDICATOR,CFG?
+//   INDICATOR,SET,HOLD|STOPPED_HOLD|BLINK|DEADBAND|THR_DEADBAND|RELEASE|AUTO,<val>
 //
 // All commands end with '\n'.
 // ============================================================
@@ -60,13 +64,19 @@ const uint8_t PI_TX = 12;
 const uint8_t PI_RX = 13;
 
 // HC-SR04 (ECHO via dual 10k divider into 3.3 V GPIO)
-// Front/right moved off GP6/7 and GP10/11 (suspect harness / flaky reads).
+// Front/right moved off GP6/7 and GP10/11 — GP6/7 reused for turn indicators.
 const uint8_t SONAR_FRONT_TRIG = 14;
 const uint8_t SONAR_FRONT_ECHO = 15;
 const uint8_t SONAR_LEFT_TRIG  = 8;
 const uint8_t SONAR_LEFT_ECHO  = 9;
 const uint8_t SONAR_RIGHT_TRIG = 16;
 const uint8_t SONAR_RIGHT_ECHO = 17;
+
+// Turn / hazard indicators (standard LEDs, active-high).
+// GP6 drives left front + left rear (each with own series resistor).
+// GP7 drives right front + right rear.
+const uint8_t INDICATOR_LEFT_PIN  = 6;
+const uint8_t INDICATOR_RIGHT_PIN = 7;
 
 const uint32_t PI_BAUD = 115200;
 
@@ -226,6 +236,28 @@ uint32_t overrideDriveDurationMs = 0;
 // Current outputs
 int steerOutput = RC_NEUTRAL;
 int throttleOutput = RC_NEUTRAL;
+
+// Turn indicators (non-blocking millis blink; serial + steer auto)
+enum IndicatorLatch {
+  IND_LATCH_NONE = 0,
+  IND_LATCH_LEFT,
+  IND_LATCH_RIGHT,
+  IND_LATCH_HAZARD
+};
+
+IndicatorLatch indicatorLatch = IND_LATCH_NONE;
+IndicatorLatch indicatorAutoSide = IND_LATCH_NONE;
+bool indicatorAutoEnable = true;
+bool indicatorBlinkPhase = false;
+uint32_t indicatorLastBlinkMs = 0;
+uint32_t indicatorOffCenterMs = 0;
+uint32_t indicatorCenteredMs = 0;
+uint32_t indicatorHoldMs = 2000;
+uint32_t indicatorStoppedHoldMs = 500;
+uint32_t indicatorBlinkMs = 400;
+int indicatorDeadbandUs = 80;
+int indicatorThrDeadbandUs = 50;
+uint32_t indicatorReleaseMs = 400;
 
 // Receiver snapshot
 int rcSteer = RC_NEUTRAL;
@@ -1024,6 +1056,232 @@ bool parseLongStrict(const char* text, long &value) {
   return true;
 }
 
+// ---------------- TURN INDICATORS ----------------------------
+
+const char* indicatorModeName() {
+  IndicatorLatch effective =
+      (indicatorLatch != IND_LATCH_NONE) ? indicatorLatch : indicatorAutoSide;
+  if (effective == IND_LATCH_LEFT) return "LEFT";
+  if (effective == IND_LATCH_RIGHT) return "RIGHT";
+  if (effective == IND_LATCH_HAZARD) return "HAZARD";
+  return "OFF";
+}
+
+void applyIndicatorOutputs() {
+  IndicatorLatch effective =
+      (indicatorLatch != IND_LATCH_NONE) ? indicatorLatch : indicatorAutoSide;
+  bool leftOn = false;
+  bool rightOn = false;
+  if (effective == IND_LATCH_HAZARD) {
+    leftOn = indicatorBlinkPhase;
+    rightOn = indicatorBlinkPhase;
+  } else if (effective == IND_LATCH_LEFT) {
+    leftOn = indicatorBlinkPhase;
+  } else if (effective == IND_LATCH_RIGHT) {
+    rightOn = indicatorBlinkPhase;
+  }
+  digitalWrite(INDICATOR_LEFT_PIN, leftOn ? HIGH : LOW);
+  digitalWrite(INDICATOR_RIGHT_PIN, rightOn ? HIGH : LOW);
+}
+
+void updateIndicatorAuto() {
+  if (!indicatorAutoEnable || indicatorLatch != IND_LATCH_NONE) {
+    indicatorAutoSide = IND_LATCH_NONE;
+    indicatorOffCenterMs = 0;
+    indicatorCenteredMs = 0;
+    return;
+  }
+
+  uint32_t nowMs = millis();
+  int steerDelta = steerOutput - RC_NEUTRAL;
+  if (REVERSE_STEERING) {
+    steerDelta = -steerDelta;
+  }
+  int thrDelta = throttleOutput - RC_NEUTRAL;
+  if (thrDelta < 0) thrDelta = -thrDelta;
+
+  bool offCenter = (steerDelta <= -indicatorDeadbandUs) ||
+                   (steerDelta >= indicatorDeadbandUs);
+  bool stopped = thrDelta <= indicatorThrDeadbandUs;
+
+  if (!offCenter) {
+    indicatorOffCenterMs = 0;
+    if (indicatorAutoSide != IND_LATCH_NONE) {
+      if (indicatorCenteredMs == 0) {
+        indicatorCenteredMs = nowMs;
+      } else if ((uint32_t)(nowMs - indicatorCenteredMs) >= indicatorReleaseMs) {
+        indicatorAutoSide = IND_LATCH_NONE;
+        indicatorCenteredMs = 0;
+      }
+    } else {
+      indicatorCenteredMs = 0;
+    }
+    return;
+  }
+
+  indicatorCenteredMs = 0;
+  IndicatorLatch side =
+      (steerDelta < 0) ? IND_LATCH_LEFT : IND_LATCH_RIGHT;
+
+  if (indicatorOffCenterMs == 0) {
+    indicatorOffCenterMs = nowMs;
+  }
+
+  uint32_t held = (uint32_t)(nowMs - indicatorOffCenterMs);
+  uint32_t needMs = stopped ? indicatorStoppedHoldMs : indicatorHoldMs;
+  if (held >= needMs) {
+    indicatorAutoSide = side;
+  }
+}
+
+void updateIndicators() {
+  updateIndicatorAuto();
+
+  uint32_t nowMs = millis();
+  if ((uint32_t)(nowMs - indicatorLastBlinkMs) >= indicatorBlinkMs) {
+    indicatorLastBlinkMs = nowMs;
+    indicatorBlinkPhase = !indicatorBlinkPhase;
+  }
+  applyIndicatorOutputs();
+}
+
+void sendIndicatorState() {
+  Serial1.print("OK,INDICATOR,STATE,");
+  Serial1.print(indicatorModeName());
+  Serial1.print(',');
+  Serial1.println(indicatorLatch != IND_LATCH_NONE ? "MANUAL" : "AUTO");
+}
+
+void sendIndicatorCfg() {
+  Serial1.print("OK,INDICATOR,CFG,");
+  Serial1.print(indicatorHoldMs);
+  Serial1.print(',');
+  Serial1.print(indicatorStoppedHoldMs);
+  Serial1.print(',');
+  Serial1.print(indicatorBlinkMs);
+  Serial1.print(',');
+  Serial1.print(indicatorDeadbandUs);
+  Serial1.print(',');
+  Serial1.print(indicatorThrDeadbandUs);
+  Serial1.print(',');
+  Serial1.print(indicatorReleaseMs);
+  Serial1.print(',');
+  Serial1.println(indicatorAutoEnable ? 1 : 0);
+}
+
+bool handleIndicatorCommand(char* line) {
+  if (strcmp(line, "INDICATOR,LEFT") == 0) {
+    indicatorLatch = IND_LATCH_LEFT;
+    indicatorAutoSide = IND_LATCH_NONE;
+    Serial1.println("OK,INDICATOR,LEFT");
+    return true;
+  }
+  if (strcmp(line, "INDICATOR,RIGHT") == 0) {
+    indicatorLatch = IND_LATCH_RIGHT;
+    indicatorAutoSide = IND_LATCH_NONE;
+    Serial1.println("OK,INDICATOR,RIGHT");
+    return true;
+  }
+  if (strcmp(line, "INDICATOR,HAZARD") == 0) {
+    indicatorLatch = IND_LATCH_HAZARD;
+    indicatorAutoSide = IND_LATCH_NONE;
+    Serial1.println("OK,INDICATOR,HAZARD");
+    return true;
+  }
+  if (strcmp(line, "INDICATOR,OFF") == 0) {
+    indicatorLatch = IND_LATCH_NONE;
+    indicatorAutoSide = IND_LATCH_NONE;
+    indicatorOffCenterMs = 0;
+    indicatorCenteredMs = 0;
+    digitalWrite(INDICATOR_LEFT_PIN, LOW);
+    digitalWrite(INDICATOR_RIGHT_PIN, LOW);
+    Serial1.println("OK,INDICATOR,OFF");
+    return true;
+  }
+  if (strcmp(line, "INDICATOR,?") == 0) {
+    sendIndicatorState();
+    return true;
+  }
+  if (strcmp(line, "INDICATOR,CFG?") == 0) {
+    sendIndicatorCfg();
+    return true;
+  }
+  if (strncmp(line, "INDICATOR,SET,", 14) == 0) {
+    char* rest = line + 14;
+    char* comma = strchr(rest, ',');
+    if (comma == NULL || comma == rest || *(comma + 1) == '\0') {
+      Serial1.println("ERR,INDICATOR,SET_FORMAT");
+      return true;
+    }
+    *comma = '\0';
+    const char* key = rest;
+    long val = 0;
+    if (!parseLongStrict(comma + 1, val)) {
+      Serial1.println("ERR,INDICATOR,SET_FORMAT");
+      return true;
+    }
+
+    if (strcmp(key, "HOLD") == 0) {
+      if (val < 500 || val > 10000) {
+        Serial1.println("ERR,INDICATOR,SET_RANGE");
+        return true;
+      }
+      indicatorHoldMs = (uint32_t)val;
+    } else if (strcmp(key, "STOPPED_HOLD") == 0) {
+      if (val < 0 || val > 5000) {
+        Serial1.println("ERR,INDICATOR,SET_RANGE");
+        return true;
+      }
+      indicatorStoppedHoldMs = (uint32_t)val;
+    } else if (strcmp(key, "BLINK") == 0) {
+      if (val < 100 || val > 1000) {
+        Serial1.println("ERR,INDICATOR,SET_RANGE");
+        return true;
+      }
+      indicatorBlinkMs = (uint32_t)val;
+    } else if (strcmp(key, "DEADBAND") == 0) {
+      if (val < 20 || val > 300) {
+        Serial1.println("ERR,INDICATOR,SET_RANGE");
+        return true;
+      }
+      indicatorDeadbandUs = (int)val;
+    } else if (strcmp(key, "THR_DEADBAND") == 0) {
+      if (val < 10 || val > 200) {
+        Serial1.println("ERR,INDICATOR,SET_RANGE");
+        return true;
+      }
+      indicatorThrDeadbandUs = (int)val;
+    } else if (strcmp(key, "RELEASE") == 0) {
+      if (val < 100 || val > 3000) {
+        Serial1.println("ERR,INDICATOR,SET_RANGE");
+        return true;
+      }
+      indicatorReleaseMs = (uint32_t)val;
+    } else if (strcmp(key, "AUTO") == 0) {
+      if (val != 0 && val != 1) {
+        Serial1.println("ERR,INDICATOR,SET_RANGE");
+        return true;
+      }
+      indicatorAutoEnable = (val == 1);
+      if (!indicatorAutoEnable) {
+        indicatorAutoSide = IND_LATCH_NONE;
+        indicatorOffCenterMs = 0;
+        indicatorCenteredMs = 0;
+      }
+    } else {
+      Serial1.println("ERR,INDICATOR,SET_KEY");
+      return true;
+    }
+
+    Serial1.print("OK,INDICATOR,SET,");
+    Serial1.print(key);
+    Serial1.print(',');
+    Serial1.println(val);
+    return true;
+  }
+  return false;
+}
+
 // ---------------- UART COMMAND HANDLER -----------------------
 
 void handleCommand(char* line) {
@@ -1041,6 +1299,14 @@ void handleCommand(char* line) {
 
   if (strcmp(line, "STATUS?") == 0) {
     sendStatus();
+    return;
+  }
+
+  // Indicators work even while STOP is latched (hazards during emergency).
+  if (strncmp(line, "INDICATOR,", 10) == 0) {
+    if (!handleIndicatorCommand(line)) {
+      Serial1.println("ERR,INDICATOR,UNKNOWN");
+    }
     return;
   }
 
@@ -1854,6 +2120,13 @@ void setup() {
 
   setNeutral();
 
+  // Turn / hazard indicator LEDs
+  pinMode(INDICATOR_LEFT_PIN, OUTPUT);
+  pinMode(INDICATOR_RIGHT_PIN, OUTPUT);
+  digitalWrite(INDICATOR_LEFT_PIN, LOW);
+  digitalWrite(INDICATOR_RIGHT_PIN, LOW);
+  indicatorLastBlinkMs = millis();
+
   // HC-SR04 pins (disabled until PULLOVER)
   for (int i = 0; i < SONAR_COUNT; i++) {
     pinMode(sonars[i].trigPin, OUTPUT);
@@ -1886,6 +2159,7 @@ void setup() {
   Serial.println("UART: 115200 baud");
   Serial.println("TX: GP12 | RX: GP13");
   Serial.println("Sonar F:14/15 L:8/9 R:16/17");
+  Serial.println("Indicators L:GP6 R:GP7 (LF+LR / RF+RR)");
   Serial.println("USB: SONAR,ON | SONAR,OFF | SONAR?");
   Serial.println("Initial mode: MANUAL");
   Serial.println("Initial caps: F20% / R20%");
@@ -1893,6 +2167,7 @@ void setup() {
   Serial.println("Override: F15% R10%, steer +/-50, max 1500ms");
   Serial.println("Pullover defaults: side 10cm band 2 front 25 creep 10");
   Serial.println("PULLOVER,CFG? | PULLOVER,SET,<KEY>,<val>");
+  Serial.println("INDICATOR,LEFT|RIGHT|HAZARD|OFF | INDICATOR,CFG?");
   Serial.println("Waiting for receiver and neutral...");
 }
 
@@ -1937,6 +2212,7 @@ void loop() {
   }
 
   updateControl();
+  updateIndicators();
 
   printDiagnostics();
 }

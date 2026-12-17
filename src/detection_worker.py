@@ -28,6 +28,8 @@ DETECTION_DEFAULTS: dict[str, Any] = {
     "correct_resets_streak": True,
     "pullover_side": "RIGHT",
     "emergency_mode": "GRADUAL_STOP",  # GRADUAL_STOP | PULLOVER
+    # How indicators behave on GRADSTOP/PULLOVER: HAZARD | SIDE | OFF | KEEP
+    "emergency_indicators": "HAZARD",
     "gradual_stop_ms": 2500,
     "auto_pullover_enable": True,  # master auto-emergency switch (both modes)
     "cooldown_ms": 15000,
@@ -136,6 +138,10 @@ class DetectionWorker:
                 em = str(data["emergency_mode"]).strip().upper()
                 if em in ("PULLOVER", "GRADUAL_STOP"):
                     self._cfg["emergency_mode"] = em
+            if "emergency_indicators" in data:
+                ei = str(data["emergency_indicators"]).strip().upper()
+                if ei in ("HAZARD", "SIDE", "OFF", "KEEP"):
+                    self._cfg["emergency_indicators"] = ei
             self._state["detection_cfg"] = dict(self._cfg)
             self._state["preview_enable"] = bool(self._cfg["preview_enable"])
             return dict(self._cfg)

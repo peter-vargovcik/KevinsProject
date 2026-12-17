@@ -12,6 +12,7 @@ Full session notes: see [CONTEXT.md](CONTEXT.md).
 | Venv | `~/arrow-env` |
 | Camera | OV5647 CSI (ribbon) |
 | LEDs | green BCM21, yellow BCM16, red BCM20 |
+| Turn indicators | RP2040 GP6 (LF+LR), GP7 (RF+RR); see `docs/Indicators_Wiring.md` |
 | Debug stream | http://kevin-car.local:8080/ (main) / :8081 (test) |
 | SSH key (laptop) | `%USERPROFILE%\.ssh\id_ed25519_pi` |
 
@@ -91,6 +92,8 @@ UART to RP2040: `/dev/serial0` @ 115200 (Pi GPIO14 TX → GP13 RX, GP12 TX → P
 Full commands: [COMMANDS.md](COMMANDS.md).
 
 Wrong-way emergency (dashboard Detection tab): default **GRADSTOP** (RP2040 ramps throttle to neutral, then latched STOP — clear with `RESET`). Optional **Pullover** LEFT/RIGHT instead.
+
+Turn / hazard lamps: dashboard **Indicators** tab (`INDICATOR,…` UART). Detection **Emergency indicators** policy (default **HAZARD**): `HAZARD` | `SIDE` | `OFF` | `KEEP`.
 
 ```bash
 source ~/arrow-env/bin/activate

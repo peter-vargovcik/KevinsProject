@@ -28,7 +28,7 @@ ECHO via **dual 10 kΩ** divider. VCC=5 V, GND common.
 | Left | GP8 | GP9 |
 | Right | GP16 | GP17 |
 
-(Old GP6/7 and GP10/11 unused.)
+(GP6/7 = turn indicators LF+LR / RF+RR; GP10/11 unused.)
 
 ## Status 2026-11-23
 

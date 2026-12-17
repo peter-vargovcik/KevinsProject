@@ -473,6 +473,95 @@ class Rp2040Client:
             raise RuntimeError(line)
         return line
 
+    def indicator_left(self, timeout_s: Optional[float] = None) -> str:
+        self.send_raw("INDICATOR,LEFT")
+        line = self.wait_line(
+            prefixes=("OK,INDICATOR,LEFT", "ERR,"), timeout_s=timeout_s
+        )
+        if line.startswith("ERR,"):
+            raise RuntimeError(line)
+        return line
+
+    def indicator_right(self, timeout_s: Optional[float] = None) -> str:
+        self.send_raw("INDICATOR,RIGHT")
+        line = self.wait_line(
+            prefixes=("OK,INDICATOR,RIGHT", "ERR,"), timeout_s=timeout_s
+        )
+        if line.startswith("ERR,"):
+            raise RuntimeError(line)
+        return line
+
+    def indicator_hazard(self, timeout_s: Optional[float] = None) -> str:
+        self.send_raw("INDICATOR,HAZARD")
+        line = self.wait_line(
+            prefixes=("OK,INDICATOR,HAZARD", "ERR,"), timeout_s=timeout_s
+        )
+        if line.startswith("ERR,"):
+            raise RuntimeError(line)
+        return line
+
+    def indicator_off(self, timeout_s: Optional[float] = None) -> str:
+        self.send_raw("INDICATOR,OFF")
+        line = self.wait_line(
+            prefixes=("OK,INDICATOR,OFF", "ERR,"), timeout_s=timeout_s
+        )
+        if line.startswith("ERR,"):
+            raise RuntimeError(line)
+        return line
+
+    def indicator_state(self, timeout_s: Optional[float] = None) -> dict:
+        """Query INDICATOR,? → {mode, source}."""
+        self.send_raw("INDICATOR,?")
+        line = self.wait_line(
+            prefixes=("OK,INDICATOR,STATE,", "ERR,"), timeout_s=timeout_s
+        )
+        if line.startswith("ERR,"):
+            raise RuntimeError(line)
+        parts = line.split(",")
+        # OK,INDICATOR,STATE,<mode>,AUTO|MANUAL
+        if len(parts) < 5:
+            raise RuntimeError(f"Bad indicator STATE: {line!r}")
+        return {
+            "mode": parts[3].strip().upper(),
+            "source": parts[4].strip().upper(),
+            "raw": line.strip(),
+        }
+
+    def indicator_cfg(self, timeout_s: Optional[float] = None) -> dict:
+        """Query INDICATOR,CFG? → hold/stopped_hold/blink/deadband/thr_deadband/release/auto."""
+        self.send_raw("INDICATOR,CFG?")
+        line = self.wait_line(
+            prefixes=("OK,INDICATOR,CFG,", "ERR,"), timeout_s=timeout_s
+        )
+        if line.startswith("ERR,"):
+            raise RuntimeError(line)
+        parts = line.split(",")
+        # OK,INDICATOR,CFG,hold,stopped_hold,blink,deadband,thr_deadband,release,auto
+        if len(parts) < 10:
+            raise RuntimeError(f"Bad indicator CFG: {line!r}")
+        return {
+            "hold": int(parts[3]),
+            "stopped_hold": int(parts[4]),
+            "blink": int(parts[5]),
+            "deadband": int(parts[6]),
+            "thr_deadband": int(parts[7]),
+            "release": int(parts[8]),
+            "auto": int(parts[9]) == 1,
+        }
+
+    def indicator_set(
+        self, key: str, value: int, timeout_s: Optional[float] = None
+    ) -> str:
+        """Set one indicator tunable (HOLD, STOPPED_HOLD, BLINK, …)."""
+        key_u = key.strip().upper()
+        self.send_raw(f"INDICATOR,SET,{key_u},{int(value)}")
+        line = self.wait_line(
+            prefixes=(f"OK,INDICATOR,SET,{key_u}", "ERR,"), timeout_s=timeout_s
+        )
+        if line.startswith("ERR,"):
+            raise RuntimeError(line)
+        return line
+
     def sonar_on(self, timeout_s: Optional[float] = None) -> str:
         """Enable continuous RANGE3,front,left,right (no motion)."""
         self.send_raw("SONAR,ON")

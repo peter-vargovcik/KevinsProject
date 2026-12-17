@@ -72,6 +72,35 @@ PULLOVER_CLAMP = {
     "timeout": (3000, 60000),
 }
 
+INDICATOR_DEFAULTS: dict[str, Any] = {
+    "mode": "OFF",
+    "source": "AUTO",
+    "hold": 2000,
+    "stopped_hold": 500,
+    "blink": 400,
+    "deadband": 80,
+    "thr_deadband": 50,
+    "release": 400,
+    "auto": True,
+}
+INDICATOR_SET_KEYS = {
+    "hold": "HOLD",
+    "stopped_hold": "STOPPED_HOLD",
+    "blink": "BLINK",
+    "deadband": "DEADBAND",
+    "thr_deadband": "THR_DEADBAND",
+    "release": "RELEASE",
+    "auto": "AUTO",
+}
+INDICATOR_CLAMP = {
+    "hold": (500, 10000),
+    "stopped_hold": (0, 5000),
+    "blink": (100, 1000),
+    "deadband": (20, 300),
+    "thr_deadband": (10, 200),
+    "release": (100, 3000),
+}
+
 _lock = threading.Lock()
 _state: dict[str, Any] = {
     "front": -1,
@@ -95,6 +124,7 @@ _state: dict[str, Any] = {
     "pi_control": False,
     "joystick_ms": DEFAULT_JOYSTICK_MS,
     "pullover": dict(PULLOVER_DEFAULTS),
+    "indicator": dict(INDICATOR_DEFAULTS),
     "uart_ready": False,
     "last_event": "",
     "log": [],
@@ -142,10 +172,79 @@ def _get_train() -> TrainCapture:
     return _train
 
 
+def _refresh_indicator_state(c: Rp2040Client) -> dict[str, Any]:
+    """Pull INDICATOR,? (+ optional CFG) into _state['indicator']."""
+    st = c.indicator_state()
+    with _lock:
+        ind = dict(_state.get("indicator") or INDICATOR_DEFAULTS)
+        ind["mode"] = st.get("mode", "OFF")
+        ind["source"] = st.get("source", "AUTO")
+        _state["indicator"] = ind
+        return dict(ind)
+
+
+def _apply_emergency_indicators(
+    c: Rp2040Client, manoeuvre: str, side: str
+) -> Optional[str]:
+    """Apply detection emergency_indicators policy. Returns restore mode or None."""
+    policy = str(
+        _get_detection().get_cfg().get("emergency_indicators") or "HAZARD"
+    ).strip().upper()
+    if policy == "KEEP":
+        return None
+    saved = "OFF"
+    try:
+        saved = str(c.indicator_state().get("mode") or "OFF").upper()
+    except Exception as exc:
+        _push_log(f"WARN,INDICATOR,STATE,{exc}")
+    try:
+        if policy == "HAZARD":
+            c.indicator_hazard()
+        elif policy == "SIDE":
+            if manoeuvre == "PULLOVER":
+                if side.upper() == "LEFT":
+                    c.indicator_left()
+                else:
+                    c.indicator_right()
+            else:
+                c.indicator_hazard()
+        elif policy == "OFF":
+            c.indicator_off()
+            return "OFF"  # leave off — restore is no-op to OFF
+        else:
+            return None
+        _refresh_indicator_state(c)
+    except Exception as exc:
+        _push_log(f"WARN,INDICATOR,EMERGENCY,{exc}")
+        return None
+    if policy == "OFF":
+        return "OFF"
+    return saved
+
+
+def _restore_emergency_indicators(c: Rp2040Client, saved: Optional[str]) -> None:
+    if saved is None:
+        return
+    mode = str(saved).strip().upper()
+    try:
+        if mode == "LEFT":
+            c.indicator_left()
+        elif mode == "RIGHT":
+            c.indicator_right()
+        elif mode == "HAZARD":
+            c.indicator_hazard()
+        else:
+            c.indicator_off()
+        _refresh_indicator_state(c)
+    except Exception as exc:
+        _push_log(f"WARN,INDICATOR,RESTORE,{exc}")
+
+
 def _auto_emergency(mode: str, side: str) -> None:
     """Called from detection thread when wrong streak hits threshold."""
     mode_u = (mode or "GRADUAL_STOP").strip().upper()
     side_u = side.strip().upper()
+    saved_ind: Optional[str] = None
     try:
         with _cmd_lock:
             c = _get_client()
@@ -154,6 +253,9 @@ def _auto_emergency(mode: str, side: str) -> None:
             except Exception:
                 pass
             _ensure_heartbeat()
+            saved_ind = _apply_emergency_indicators(
+                c, "PULLOVER" if mode_u == "PULLOVER" else "GRADSTOP", side_u
+            )
             if mode_u == "PULLOVER":
                 if side_u == "LEFT":
                     msg = c.pullover_left()
@@ -171,14 +273,16 @@ def _auto_emergency(mode: str, side: str) -> None:
                 waiter = _wait_auto_gradstop_done
         _push_log(msg)
         threading.Thread(
-            target=waiter, args=(c,), daemon=True, name="emerg-wait"
+            target=waiter, args=(c, saved_ind), daemon=True, name="emerg-wait"
         ).start()
     except Exception as exc:
         _push_log(f"ERR,AUTO_EMERGENCY,{exc}")
         _get_detection().set_pullover_busy(False)
 
 
-def _wait_auto_pullover_done(c: Rp2040Client) -> None:
+def _wait_auto_pullover_done(
+    c: Rp2040Client, saved_ind: Optional[str] = None
+) -> None:
     try:
         # Do not hold _cmd_lock — wait_line only reads the RX queue.
         line = c.wait_pullover_done(timeout_s=20.0)
@@ -186,10 +290,17 @@ def _wait_auto_pullover_done(c: Rp2040Client) -> None:
     except Exception as exc:
         _push_log(f"ERR,PULLOVER_WAIT,{exc}")
     finally:
+        policy = str(
+            _get_detection().get_cfg().get("emergency_indicators") or "HAZARD"
+        ).upper()
+        if policy in ("HAZARD", "SIDE"):
+            _restore_emergency_indicators(c, saved_ind)
         _get_detection().mark_pullover_done()
 
 
-def _wait_auto_gradstop_done(c: Rp2040Client) -> None:
+def _wait_auto_gradstop_done(
+    c: Rp2040Client, saved_ind: Optional[str] = None
+) -> None:
     try:
         cfg = _get_detection().get_cfg()
         # Allow ramp duration + margin
@@ -199,6 +310,11 @@ def _wait_auto_gradstop_done(c: Rp2040Client) -> None:
     except Exception as exc:
         _push_log(f"ERR,GRADSTOP_WAIT,{exc}")
     finally:
+        policy = str(
+            _get_detection().get_cfg().get("emergency_indicators") or "HAZARD"
+        ).upper()
+        if policy in ("HAZARD", "SIDE"):
+            _restore_emergency_indicators(c, saved_ind)
         _get_detection().mark_pullover_done()
 
 
@@ -318,6 +434,7 @@ def _snapshot() -> dict[str, Any]:
         snap["pi_control"] = _pi_control
         snap["joystick_ms"] = _joystick_ms
         snap["pullover"] = dict(_state.get("pullover") or PULLOVER_DEFAULTS)
+        snap["indicator"] = dict(_state.get("indicator") or INDICATOR_DEFAULTS)
         snap["log"] = list(_log)
     snap.update(_get_detection().snapshot())
     snap.update(_get_train().snapshot())
@@ -339,11 +456,18 @@ def _set_uart_ready(ok: bool) -> None:
 
 def _status_loop() -> None:
     global _uart_fail_streak
+    tick = 0
     while not _status_stop.wait(0.5):
         try:
             with _cmd_lock:
                 c = _get_client()
                 c.status()
+                tick += 1
+                if tick % 2 == 0:
+                    try:
+                        _refresh_indicator_state(c)
+                    except Exception:
+                        pass
             _set_uart_ready(True)
         except Exception:
             _set_uart_ready(False)
@@ -689,6 +813,7 @@ PAGE = r"""<!DOCTYPE html>
     <button type="button" class="tab active" data-tab="sonar">Sonar</button>
     <button type="button" class="tab" data-tab="pullover">Pullover</button>
     <button type="button" class="tab" data-tab="detection">Detection</button>
+    <button type="button" class="tab" data-tab="indicators">Indicators</button>
     <button type="button" class="tab" data-tab="train">Train</button>
     <button type="button" class="tab" data-tab="drive">Drive</button>
     <button type="button" class="tab" data-tab="log">Log</button>
@@ -780,6 +905,32 @@ PAGE = r"""<!DOCTYPE html>
             </label>
           </div>
         </div>
+        <div class="radio-group" role="radiogroup" aria-label="Emergency indicators">
+          <div class="rg-label">Emergency indicators</div>
+          <div class="rg-options">
+            <label class="rg-btn" for="detIndHazard">
+              <input type="radio" name="detEmergInd" id="detIndHazard" value="HAZARD" checked/>
+              <span class="rg-mark" aria-hidden="true"></span>
+              <span>Hazards</span>
+            </label>
+            <label class="rg-btn" for="detIndSide">
+              <input type="radio" name="detEmergInd" id="detIndSide" value="SIDE"/>
+              <span class="rg-mark" aria-hidden="true"></span>
+              <span>Side</span>
+            </label>
+            <label class="rg-btn" for="detIndOff">
+              <input type="radio" name="detEmergInd" id="detIndOff" value="OFF"/>
+              <span class="rg-mark" aria-hidden="true"></span>
+              <span>Off</span>
+            </label>
+            <label class="rg-btn" for="detIndKeep">
+              <input type="radio" name="detEmergInd" id="detIndKeep" value="KEEP"/>
+              <span class="rg-mark" aria-hidden="true"></span>
+              <span>Keep</span>
+            </label>
+          </div>
+        </div>
+        <p class="hint">Hazards = both sides blink. Side = pullover turn signal (gradual stop still hazards). Off = clear lamps. Keep = leave indicators alone.</p>
         <div class="row">
           <button type="button" id="btnDetArm2" class="ok">Arm detection</button>
           <button type="button" id="btnDetDisarm2" class="bad">Disarm</button>
@@ -832,6 +983,45 @@ PAGE = r"""<!DOCTYPE html>
           <button type="button" id="btnDetCfg" class="accent">Apply detection cfg</button>
         </div>
         <img id="detPreviewImg" class="preview" alt="detection preview (armed only)" src=""/>
+      </section>
+    </div>
+  </div>
+
+  <div class="tab-panel" id="tab-indicators">
+    <div class="grid">
+      <section class="panel full">
+        <h2>Turn indicators / hazards</h2>
+        <p class="hint">RP2040 GP6 = left (LF+LR) · GP7 = right (RF+RR). Standard LEDs, 220 Ω each. Auto blinks on steer-hold or stopped+steer.</p>
+        <div class="row">
+          <span class="hint">State: <b id="indState">OFF</b> · <span id="indSource">AUTO</span></span>
+        </div>
+        <div class="row">
+          <button type="button" id="btnIndLeft" class="accent">Left</button>
+          <button type="button" id="btnIndRight" class="accent">Right</button>
+          <button type="button" id="btnIndHazard" class="bad">Hazards</button>
+          <button type="button" id="btnIndOff">Off</button>
+        </div>
+        <div class="row">
+          <label class="chk"><input type="checkbox" id="indAuto" checked/> Auto signals</label>
+        </div>
+        <div class="row">
+          <label class="cap">Hold (moving)
+            <input type="range" id="indHold" min="500" max="10000" step="100" value="2000"/>
+            <span class="capnum"><span id="indHoldN">2000</span> ms</span>
+          </label>
+          <label class="cap">Stopped hold
+            <input type="range" id="indStopped" min="0" max="5000" step="50" value="500"/>
+            <span class="capnum"><span id="indStoppedN">500</span> ms</span>
+          </label>
+          <label class="cap">Blink half-period
+            <input type="range" id="indBlink" min="100" max="1000" step="50" value="400"/>
+            <span class="capnum"><span id="indBlinkN">400</span> ms</span>
+          </label>
+        </div>
+        <div class="row">
+          <button type="button" id="btnIndCfg" class="accent">Apply indicator cfg</button>
+          <button type="button" id="btnIndReload">Reload from board</button>
+        </div>
       </section>
     </div>
   </div>
@@ -1047,6 +1237,7 @@ function render(s) {
     ["pred", `${s.pred_label || "—"} ${(s.pred_conf||0).toFixed?.(2) ?? s.pred_conf} [${s.pred_status||"—"}]`],
     ["wrong streak", `${s.wrong_streak ?? 0} / ${(s.detection_cfg||{}).wrong_streak_n ?? "?"}`],
     ["cool left", (s.cooldown_remaining_ms ?? 0) + " ms"],
+    ["indicators", `${(s.indicator||{}).mode || "OFF"} (${(s.indicator||{}).source || "?"})`],
     ["pi control", s.pi_control ? "ON" : "OFF"],
     ["uptime", s.uptime_ms + " ms"],
   ];
@@ -1055,6 +1246,7 @@ function render(s) {
   ).join("");
   syncPullSliders(p);
   syncDetCfg(s.detection_cfg);
+  syncIndicator(s.indicator);
   const img = $("detPreviewImg");
   if (s.detection_armed && s.preview_enable) {
     if (!img.dataset.live) {
@@ -1152,6 +1344,14 @@ function syncDetCfg(c) {
     $("detEmergGrad").checked = grad;
     $("detEmergPull").checked = !grad;
   }
+  if (c.emergency_indicators && !String(skip || "").startsWith("detInd")) {
+    const ei = c.emergency_indicators;
+    const map = {HAZARD:"detIndHazard", SIDE:"detIndSide", OFF:"detIndOff", KEEP:"detIndKeep"};
+    Object.keys(map).forEach(k => {
+      const el = $(map[k]);
+      if (el) el.checked = (ei === k);
+    });
+  }
   if (skip !== "detSide" && c.pullover_side) $("detSide").value = c.pullover_side;
   if (skip !== "detAuto") $("detAuto").checked = !!c.auto_pullover_enable;
   if (skip !== "detPreview") $("detPreview").checked = !!c.preview_enable;
@@ -1166,6 +1366,11 @@ function getEmergMode() {
   return checked ? checked.value : "GRADUAL_STOP";
 }
 
+function getEmergInd() {
+  const checked = document.querySelector('input[name="detEmergInd"]:checked');
+  return checked ? checked.value : "HAZARD";
+}
+
 function syncEmergModeUi() {
   const grad = getEmergMode() === "GRADUAL_STOP";
   const sideWrap = $("detSideWrap");
@@ -1175,6 +1380,22 @@ function syncEmergModeUi() {
   const name = grad ? "Gradual stop" : "Pullover";
   $("btnEmergTest").textContent = name + " (test)";
   $("btnEmergAbort").textContent = name + " abort";
+}
+
+function syncIndicator(ind) {
+  if (!ind) return;
+  const skip = document.activeElement && document.activeElement.id;
+  if ($("indState")) $("indState").textContent = ind.mode || "OFF";
+  if ($("indSource")) $("indSource").textContent = ind.source || "AUTO";
+  if (skip !== "indAuto" && ind.auto !== undefined) $("indAuto").checked = !!ind.auto;
+  const set = (id, nid, val) => {
+    if (val === undefined || val === null || skip === id) return;
+    $(id).value = val;
+    if (nid) $(nid).textContent = val;
+  };
+  set("indHold", "indHoldN", ind.hold);
+  set("indStopped", "indStoppedN", ind.stopped_hold);
+  set("indBlink", "indBlinkN", ind.blink);
 }
 
 async function api(path, opts={}) {
@@ -1291,6 +1512,7 @@ $("btnDetCfg").onclick = () => post("/api/detection/cfg", {
   jpeg_quality: +$("detJpeg").value,
   gradual_stop_ms: +$("detGradMs").value,
   emergency_mode: getEmergMode(),
+  emergency_indicators: getEmergInd(),
   pullover_side: $("detSide").value,
   auto_pullover_enable: $("detAuto").checked,
   preview_enable: $("detPreview").checked,
@@ -1298,6 +1520,22 @@ $("btnDetCfg").onclick = () => post("/api/detection/cfg", {
   correct_resets_streak: $("detCorrectReset").checked,
   disarm_after_pullover: $("detDisarmAfter").checked,
 });
+
+bindPullLabel("indHold", "indHoldN");
+bindPullLabel("indStopped", "indStoppedN");
+bindPullLabel("indBlink", "indBlinkN");
+$("btnIndLeft").onclick = () => post("/api/indicator/left");
+$("btnIndRight").onclick = () => post("/api/indicator/right");
+$("btnIndHazard").onclick = () => post("/api/indicator/hazard");
+$("btnIndOff").onclick = () => post("/api/indicator/off");
+$("indAuto").onchange = () => post("/api/indicator/cfg", { auto: $("indAuto").checked ? 1 : 0 });
+$("btnIndCfg").onclick = () => post("/api/indicator/cfg", {
+  hold: +$("indHold").value,
+  stopped_hold: +$("indStopped").value,
+  blink: +$("indBlink").value,
+  auto: $("indAuto").checked ? 1 : 0,
+});
+$("btnIndReload").onclick = () => post("/api/indicator/cfg/reload");
 $("btnEmergTest").onclick = () => {
   if (getEmergMode() === "PULLOVER") {
     return post("/api/pullover/" + ($("detSide").value === "LEFT" ? "left" : "right"));
@@ -1742,6 +1980,7 @@ def api_detection_cfg():
             _push_log(f"WARN,GRADSTOP,SET,{exc}")
         _push_log(
             f"OK,DETECTION,CFG,mode={cfg.get('emergency_mode')},"
+            f"ind={cfg.get('emergency_indicators')},"
             f"streak={cfg['wrong_streak_n']},side={cfg['pullover_side']},"
             f"grad_ms={cfg.get('gradual_stop_ms')}"
         )
@@ -1753,6 +1992,7 @@ def api_detection_cfg():
 @app.post("/api/gradstop")
 def api_gradstop():
     try:
+        saved_ind: Optional[str] = None
         with _cmd_lock:
             c = _get_client()
             try:
@@ -1765,8 +2005,15 @@ def api_gradstop():
                 c.gradstop_set("DURATION", ms)
             except Exception as exc:
                 _push_log(f"WARN,GRADSTOP,SET,{exc}")
+            saved_ind = _apply_emergency_indicators(c, "GRADSTOP", "RIGHT")
             msg = c.gradstop()
         _push_log(msg)
+        threading.Thread(
+            target=_wait_auto_gradstop_done,
+            args=(c, saved_ind),
+            daemon=True,
+            name="gradstop-wait",
+        ).start()
         return jsonify(_snapshot())
     except Exception as exc:
         return _err(exc)
@@ -1966,6 +2213,7 @@ def api_train_model_upload():
 def api_pullover():
     global _pi_control
     try:
+        saved_ind: Optional[str] = None
         with _cmd_lock:
             c = _get_client()
             try:
@@ -1976,19 +2224,125 @@ def api_pullover():
                 _state["sonar_active"] = False
             _ensure_heartbeat()
             path = request.path
+            start_wait = False
             if path.endswith("/left"):
+                saved_ind = _apply_emergency_indicators(c, "PULLOVER", "LEFT")
                 msg = c.pullover_left()
                 _pi_control = False
+                start_wait = True
             elif path.endswith("/right"):
+                saved_ind = _apply_emergency_indicators(c, "PULLOVER", "RIGHT")
                 msg = c.pullover_right()
                 _pi_control = False
+                start_wait = True
             else:
                 msg = c.pullover_abort()
                 _get_detection().set_pullover_busy(False)
         _push_log(msg)
+        if start_wait:
+            threading.Thread(
+                target=_wait_auto_pullover_done,
+                args=(c, saved_ind),
+                daemon=True,
+                name="pullover-wait",
+            ).start()
         with _lock:
             _state["error"] = None
             _state["pi_control"] = _pi_control
+        return jsonify(_snapshot())
+    except Exception as exc:
+        return _err(exc)
+
+
+def _apply_indicator_cfg(data: dict[str, Any]) -> dict[str, Any]:
+    c = _get_client()
+    if "auto" in data:
+        c.indicator_set("AUTO", 1 if bool(int(data["auto"])) else 0)
+    for key, uart_key in INDICATOR_SET_KEYS.items():
+        if key == "auto" or key not in data:
+            continue
+        lo, hi = INDICATOR_CLAMP[key]
+        val = int(data[key])
+        val = max(lo, min(hi, val))
+        c.indicator_set(uart_key, val)
+    cfg = c.indicator_cfg()
+    st = c.indicator_state()
+    merged = dict(INDICATOR_DEFAULTS)
+    merged.update(cfg)
+    merged["mode"] = st.get("mode", "OFF")
+    merged["source"] = st.get("source", "AUTO")
+    with _lock:
+        _state["indicator"] = merged
+        _state["error"] = None
+    return merged
+
+
+def _reload_indicator_cfg() -> dict[str, Any]:
+    c = _get_client()
+    cfg = c.indicator_cfg()
+    st = c.indicator_state()
+    merged = dict(INDICATOR_DEFAULTS)
+    merged.update(cfg)
+    merged["mode"] = st.get("mode", "OFF")
+    merged["source"] = st.get("source", "AUTO")
+    with _lock:
+        _state["indicator"] = merged
+        _state["error"] = None
+    return merged
+
+
+@app.post("/api/indicator/left")
+@app.post("/api/indicator/right")
+@app.post("/api/indicator/hazard")
+@app.post("/api/indicator/off")
+def api_indicator_mode():
+    try:
+        with _cmd_lock:
+            c = _get_client()
+            path = request.path
+            if path.endswith("/left"):
+                msg = c.indicator_left()
+            elif path.endswith("/right"):
+                msg = c.indicator_right()
+            elif path.endswith("/hazard"):
+                msg = c.indicator_hazard()
+            else:
+                msg = c.indicator_off()
+            _refresh_indicator_state(c)
+        _push_log(msg)
+        return jsonify(_snapshot())
+    except Exception as exc:
+        return _err(exc)
+
+
+@app.post("/api/indicator/cfg")
+def api_indicator_cfg():
+    try:
+        data = request.get_json(force=True, silent=True) or {}
+        with _cmd_lock:
+            cfg = _apply_indicator_cfg(data)
+        _push_log(
+            "OK,INDICATOR,CFG,"
+            f"{cfg['hold']},{cfg['stopped_hold']},{cfg['blink']},"
+            f"{cfg['deadband']},{cfg['thr_deadband']},{cfg['release']},"
+            f"{int(cfg['auto'])}"
+        )
+        return jsonify(_snapshot())
+    except Exception as exc:
+        return _err(exc)
+
+
+@app.post("/api/indicator/cfg/reload")
+def api_indicator_cfg_reload():
+    try:
+        with _cmd_lock:
+            cfg = _reload_indicator_cfg()
+        _push_log(
+            "OK,INDICATOR,CFG,"
+            f"{cfg['hold']},{cfg['stopped_hold']},{cfg['blink']},"
+            f"{cfg['deadband']},{cfg['thr_deadband']},{cfg['release']},"
+            f"{int(cfg['auto'])}"
+        )
         return jsonify(_snapshot())
     except Exception as exc:
         return _err(exc)

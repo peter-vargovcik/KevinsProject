@@ -4,8 +4,8 @@ Three ultrasonic sensors for `BT_project_v5` pull-over. Sonar is **off** until `
 
 ## Pin map
 
-Already used: GP2/3 RC in, GP4/5 servo/ESC, GP12/13 UART to Pi.  
-(GP6/7 and GP10/11 are free — previous front/right pins; do not reuse without updating firmware.)
+Already used: GP2/3 RC in, GP4/5 servo/ESC, GP12/13 UART to Pi, **GP6/7 turn indicators**.  
+(GP10/11 remain free. See [Indicators_Wiring.md](Indicators_Wiring.md) for LEDs on GP6/7.)
 
 | Sensor | TRIG (3.3 V out) | ECHO (via divider into GPIO) |
 |--------|------------------|------------------------------|

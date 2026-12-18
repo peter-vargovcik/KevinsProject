@@ -95,6 +95,8 @@ Wrong-way emergency (dashboard Detection tab): default **GRADSTOP** (RP2040 ramp
 
 Turn / hazard lamps: dashboard **Indicators** tab (`INDICATOR,…` UART). Detection **Emergency indicators** policy (default **HAZARD**): `HAZARD` | `SIDE` | `OFF` | `KEEP`.
 
+Timed pull: Detection **Timed pull** / **Timed pull** tab — open-loop LEFT/RIGHT (`TIMEDPULL,…`). Optional sonar interrupt (default on). Settings persist in `data/dashboard_settings.json` with the rest of the dashboard.
+
 ```bash
 source ~/arrow-env/bin/activate
 pip install pyserial   # once

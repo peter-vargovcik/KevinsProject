@@ -1,0 +1,52 @@
+{
+  "detection": {
+    "wrong_streak_n": 5,
+    "confidence_min": 0.6,
+    "none_resets_streak": true,
+    "correct_resets_streak": true,
+    "pullover_side": "RIGHT",
+    "emergency_mode": "GRADUAL_STOP",
+    "emergency_indicators": "HAZARD",
+    "gradual_stop_ms": 2500,
+    "auto_pullover_enable": true,
+    "cooldown_ms": 15000,
+    "disarm_after_pullover": false,
+    "process_every_n": 2,
+    "preview_enable": true,
+    "jpeg_quality": 65
+  },
+  "pullover": {
+    "side": 10,
+    "band": 2,
+    "front": 25,
+    "creep": 10,
+    "steer": 28,
+    "stable": 400,
+    "timeout": 15000
+  },
+  "timed_pull": {
+    "creep_pct": 12,
+    "creep_ms": 800,
+    "steer_pct": 35,
+    "turn_thr_pct": 10,
+    "turn_ms": 1500,
+    "straight_thr_pct": 0,
+    "straight_ms": 400,
+    "sonar_interrupt": true,
+    "interrupt_cm": 10
+  },
+  "indicator": {
+    "hold": 2000,
+    "stopped_hold": 500,
+    "blink": 400,
+    "deadband": 80,
+    "thr_deadband": 50,
+    "release": 400,
+    "auto": true
+  },
+  "drive": {
+    "forward_cap": 25,
+    "reverse_cap": 25,
+    "joystick_ms": 280
+  }
+}

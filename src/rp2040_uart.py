@@ -473,6 +473,84 @@ class Rp2040Client:
             raise RuntimeError(line)
         return line
 
+    def timedpull_left(self, timeout_s: Optional[float] = None) -> str:
+        self.send_raw("TIMEDPULL,LEFT")
+        line = self.wait_line(
+            prefixes=("OK,TIMEDPULL,LEFT", "ERR,"), timeout_s=timeout_s
+        )
+        if line.startswith("ERR,"):
+            raise RuntimeError(line)
+        return line
+
+    def timedpull_right(self, timeout_s: Optional[float] = None) -> str:
+        self.send_raw("TIMEDPULL,RIGHT")
+        line = self.wait_line(
+            prefixes=("OK,TIMEDPULL,RIGHT", "ERR,"), timeout_s=timeout_s
+        )
+        if line.startswith("ERR,"):
+            raise RuntimeError(line)
+        return line
+
+    def timedpull_abort(self, timeout_s: Optional[float] = None) -> str:
+        self.send_raw("TIMEDPULL,ABORT")
+        line = self.wait_line(
+            prefixes=("ERR,TIMEDPULL,ABORT", "OK,TIMEDPULL,ABORT", "ERR,"),
+            timeout_s=timeout_s,
+        )
+        return line
+
+    def timedpull_cfg(self, timeout_s: Optional[float] = None) -> dict:
+        """Query TIMEDPULL,CFG? → creep/turn/straight + sonar interrupt fields."""
+        self.send_raw("TIMEDPULL,CFG?")
+        line = self.wait_line(
+            prefixes=("OK,TIMEDPULL,CFG,", "ERR,"), timeout_s=timeout_s
+        )
+        if line.startswith("ERR,"):
+            raise RuntimeError(line)
+        parts = line.split(",")
+        # OK,TIMEDPULL,CFG,creep_pct,creep_ms,steer_pct,turn_thr,turn_ms,
+        # straight_thr,straight_ms,sonar,interrupt_cm
+        if len(parts) < 12:
+            raise RuntimeError(f"Bad timedpull CFG: {line!r}")
+        return {
+            "creep_pct": int(parts[3]),
+            "creep_ms": int(parts[4]),
+            "steer_pct": int(parts[5]),
+            "turn_thr_pct": int(parts[6]),
+            "turn_ms": int(parts[7]),
+            "straight_thr_pct": int(parts[8]),
+            "straight_ms": int(parts[9]),
+            "sonar_interrupt": int(parts[10]) == 1,
+            "interrupt_cm": int(parts[11]),
+        }
+
+    def timedpull_set(
+        self, key: str, value: int, timeout_s: Optional[float] = None
+    ) -> str:
+        key_u = key.strip().upper()
+        self.send_raw(f"TIMEDPULL,SET,{key_u},{int(value)}")
+        line = self.wait_line(
+            prefixes=(f"OK,TIMEDPULL,SET,{key_u}", "ERR,"), timeout_s=timeout_s
+        )
+        if line.startswith("ERR,"):
+            raise RuntimeError(line)
+        return line
+
+    def wait_timedpull_done(self, timeout_s: float = 30.0) -> str:
+        """Wait for DONE,TIMEDPULL or a TIMEDPULL / shared safety error."""
+        line = self.wait_line(
+            prefixes=(
+                "DONE,TIMEDPULL",
+                "ERR,TIMEDPULL,",
+                "ERR,PI_TIMEOUT",
+                "ERR,RC_LOST",
+            ),
+            timeout_s=timeout_s,
+        )
+        if line.startswith("ERR,"):
+            raise RuntimeError(line)
+        return line
+
     def indicator_left(self, timeout_s: Optional[float] = None) -> str:
         self.send_raw("INDICATOR,LEFT")
         line = self.wait_line(

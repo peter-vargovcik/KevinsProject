@@ -21,6 +21,8 @@ temp/
 logs/
 data/train/**
 !data/train/.gitkeep
+data/dashboard_settings.json
+!data/dashboard_settings.example.json
 *.zip
 models/teachable/*.zip
 models/teachable/archives/

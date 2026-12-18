@@ -27,8 +27,8 @@ DETECTION_DEFAULTS: dict[str, Any] = {
     "none_resets_streak": True,
     "correct_resets_streak": True,
     "pullover_side": "RIGHT",
-    "emergency_mode": "GRADUAL_STOP",  # GRADUAL_STOP | PULLOVER
-    # How indicators behave on GRADSTOP/PULLOVER: HAZARD | SIDE | OFF | KEEP
+    "emergency_mode": "GRADUAL_STOP",  # GRADUAL_STOP | PULLOVER | TIMED_PULL
+    # How indicators behave on emergency: HAZARD | SIDE | OFF | KEEP
     "emergency_indicators": "HAZARD",
     "gradual_stop_ms": 2500,
     "auto_pullover_enable": True,  # master auto-emergency switch (both modes)
@@ -79,7 +79,7 @@ class DetectionWorker:
         model_dir: Path = DEFAULT_MODEL_DIR,
     ) -> None:
         self._leds = leds
-        # on_emergency(mode, side) — mode is GRADUAL_STOP | PULLOVER
+        # on_emergency(mode, side) — GRADUAL_STOP | PULLOVER | TIMED_PULL
         self._on_emergency = on_emergency
         self._on_log = on_log
         self._model_dir = Path(model_dir)
@@ -136,7 +136,7 @@ class DetectionWorker:
                     self._cfg["pullover_side"] = side
             if "emergency_mode" in data:
                 em = str(data["emergency_mode"]).strip().upper()
-                if em in ("PULLOVER", "GRADUAL_STOP"):
+                if em in ("PULLOVER", "GRADUAL_STOP", "TIMED_PULL"):
                     self._cfg["emergency_mode"] = em
             if "emergency_indicators" in data:
                 ei = str(data["emergency_indicators"]).strip().upper()

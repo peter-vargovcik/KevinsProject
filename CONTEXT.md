@@ -1,11 +1,12 @@
 # Project context — Wrong-way arrow + RC pull-over
 
-Updated: **2026-12-17**.
+Updated: **2026-12-18**.
 
 ## Goal
 
 1. Detect directional arrows with a CSI camera (wrong-way → LED alert / emergency).
-2. RP2040 RC car control from Pi UART; **pull-over**, **GRADSTOP**, and **turn/hazard indicators**.
+2. RP2040 RC car control from Pi UART; **pull-over**, **GRADSTOP**, **TIMEDPULL**, and **turn/hazard indicators**.
+3. Global dashboard settings JSON on the Pi for all configurables.
 
 ## Hardware / access
 
@@ -47,8 +48,10 @@ Docs: [docs/Indicators_Wiring.md](docs/Indicators_Wiring.md). Non-blocking `mill
 - [x] Train tab: CSI burst capture → Teachable Machine → model zip deploy
 - [x] Hostname / hotspot: `kevin-car.local` + Avahi; Galaxy hotspot DHCP
 - [x] Indicators firmware flashed (COM4); Pi deployed; `smoke_indicators.sh` OK
+- [x] TIMEDPULL open-loop emergency + optional sonar interrupt; global `data/dashboard_settings.json`
 - [ ] End-to-end front-collision pullover with reliable reflections
 - [ ] Physical LED harness verify (GP6/GP7 + 220 Ω per lamp)
+- [ ] Bench-tune timed-pull phase times/powers with wheels lifted
 
 ## Resume next
 

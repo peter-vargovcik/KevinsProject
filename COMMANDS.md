@@ -277,6 +277,8 @@ Browser: `http://kevin-car.local:8088/` (home fallback `http://192.168.1.152:808
 - Armed-only MJPEG preview (`/api/detection/mjpeg`)
 - **GRADSTOP** — RP2040 ramps throttle to neutral then latches STOP (`RESET` to clear). UART: `GRADSTOP` / `GRADSTOP,ABORT` / `GRADSTOP,CFG?` / `GRADSTOP,SET,DURATION,2500`
 - **Indicators** tab — Left / Right / Hazards / Off + auto hold/blink tunables (RP2040 GP6/GP7). Detection **Emergency indicators**: HAZARD (default) / SIDE / OFF / KEEP
+- **Timed pull** — open-loop LEFT/RIGHT emergency (creep→turn→straighten→latched STOP); optional sonar interrupt (default on). Detection mode `TIMED_PULL`
+- **Global dashboard JSON** — `/home/pi/KevinsProject/data/dashboard_settings.json` persists all Apply settings across restarts
 - Wiring: [docs/Indicators_Wiring.md](docs/Indicators_Wiring.md)
 - **Train tab** → CSI live preview + configurable burst capture → **Download frwrd/rvrs/Contrl** (or all) → Teachable Machine on laptop → **Upload model to Pi** (`/api/train/dataset/<class>.zip`, `/api/train/model/upload`)
 - Virtual joystick (Pi control ON → AUTO + capped DRIVE pulses)
@@ -305,6 +307,12 @@ INDICATOR,SET,HOLD,2000
 INDICATOR,SET,STOPPED_HOLD,500
 INDICATOR,SET,BLINK,400
 INDICATOR,SET,AUTO,1
+TIMEDPULL,LEFT
+TIMEDPULL,RIGHT
+TIMEDPULL,ABORT
+TIMEDPULL,CFG?
+TIMEDPULL,SET,SONAR,1
+TIMEDPULL,SET,INTERRUPT_CM,10
 ```
 
 **Start on boot** (systemd + 60 s health watchdog):

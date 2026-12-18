@@ -32,6 +32,11 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from flask import Flask, Response, jsonify, render_template_string, request
 
+from dashboard_settings import (  # noqa: E402
+    DEFAULTS as DASHBOARD_DEFAULTS,
+    load_settings,
+    save_settings,
+)
 from detection_worker import DETECTION_DEFAULTS, DetectionWorker  # noqa: E402
 from rp2040_uart import Rp2040Client, parse_status  # noqa: E402
 from status_leds import get_leds  # noqa: E402
@@ -101,6 +106,42 @@ INDICATOR_CLAMP = {
     "release": (100, 3000),
 }
 
+TIMED_PULL_DEFAULTS: dict[str, Any] = dict(
+    DASHBOARD_DEFAULTS.get("timed_pull")
+    or {
+        "creep_pct": 12,
+        "creep_ms": 800,
+        "steer_pct": 35,
+        "turn_thr_pct": 10,
+        "turn_ms": 1500,
+        "straight_thr_pct": 0,
+        "straight_ms": 400,
+        "sonar_interrupt": True,
+        "interrupt_cm": 10,
+    }
+)
+TIMED_PULL_SET_KEY = {
+    "creep_pct": "CREEP_PCT",
+    "creep_ms": "CREEP_MS",
+    "steer_pct": "STEER_PCT",
+    "turn_thr_pct": "TURN_THR_PCT",
+    "turn_ms": "TURN_MS",
+    "straight_thr_pct": "STRAIGHT_THR_PCT",
+    "straight_ms": "STRAIGHT_MS",
+    "sonar_interrupt": "SONAR",
+    "interrupt_cm": "INTERRUPT_CM",
+}
+TIMED_PULL_CLAMP = {
+    "creep_pct": (0, 40),
+    "creep_ms": (0, 10000),
+    "steer_pct": (5, 80),
+    "turn_thr_pct": (0, 40),
+    "turn_ms": (100, 15000),
+    "straight_thr_pct": (0, 40),
+    "straight_ms": (0, 10000),
+    "interrupt_cm": (3, 80),
+}
+
 _lock = threading.Lock()
 _state: dict[str, Any] = {
     "front": -1,
@@ -124,6 +165,7 @@ _state: dict[str, Any] = {
     "pi_control": False,
     "joystick_ms": DEFAULT_JOYSTICK_MS,
     "pullover": dict(PULLOVER_DEFAULTS),
+    "timed_pull": dict(TIMED_PULL_DEFAULTS),
     "indicator": dict(INDICATOR_DEFAULTS),
     "uart_ready": False,
     "last_event": "",
@@ -201,7 +243,7 @@ def _apply_emergency_indicators(
         if policy == "HAZARD":
             c.indicator_hazard()
         elif policy == "SIDE":
-            if manoeuvre == "PULLOVER":
+            if manoeuvre in ("PULLOVER", "TIMEDPULL"):
                 if side.upper() == "LEFT":
                     c.indicator_left()
                 else:
@@ -253,17 +295,26 @@ def _auto_emergency(mode: str, side: str) -> None:
             except Exception:
                 pass
             _ensure_heartbeat()
-            saved_ind = _apply_emergency_indicators(
-                c, "PULLOVER" if mode_u == "PULLOVER" else "GRADSTOP", side_u
-            )
+            if mode_u == "PULLOVER":
+                manoeuvre = "PULLOVER"
+            elif mode_u == "TIMED_PULL":
+                manoeuvre = "TIMEDPULL"
+            else:
+                manoeuvre = "GRADSTOP"
+            saved_ind = _apply_emergency_indicators(c, manoeuvre, side_u)
             if mode_u == "PULLOVER":
                 if side_u == "LEFT":
                     msg = c.pullover_left()
                 else:
                     msg = c.pullover_right()
                 waiter = _wait_auto_pullover_done
+            elif mode_u == "TIMED_PULL":
+                if side_u == "LEFT":
+                    msg = c.timedpull_left()
+                else:
+                    msg = c.timedpull_right()
+                waiter = _wait_auto_timedpull_done
             else:
-                # Push duration before start if configured
                 try:
                     ms = int(_get_detection().get_cfg().get("gradual_stop_ms", 2500))
                     c.gradstop_set("DURATION", ms)
@@ -309,6 +360,35 @@ def _wait_auto_gradstop_done(
         _push_log(line)
     except Exception as exc:
         _push_log(f"ERR,GRADSTOP_WAIT,{exc}")
+    finally:
+        policy = str(
+            _get_detection().get_cfg().get("emergency_indicators") or "HAZARD"
+        ).upper()
+        if policy in ("HAZARD", "SIDE"):
+            _restore_emergency_indicators(c, saved_ind)
+        _get_detection().mark_pullover_done()
+
+
+def _wait_auto_timedpull_done(
+    c: Rp2040Client, saved_ind: Optional[str] = None
+) -> None:
+    try:
+        with _lock:
+            tp = dict(_state.get("timed_pull") or TIMED_PULL_DEFAULTS)
+        timeout_s = max(
+            8.0,
+            (
+                float(tp.get("creep_ms", 800))
+                + float(tp.get("turn_ms", 1500))
+                + float(tp.get("straight_ms", 400))
+            )
+            / 1000.0
+            + 5.0,
+        )
+        line = c.wait_timedpull_done(timeout_s=timeout_s)
+        _push_log(line)
+    except Exception as exc:
+        _push_log(f"ERR,TIMEDPULL_WAIT,{exc}")
     finally:
         policy = str(
             _get_detection().get_cfg().get("emergency_indicators") or "HAZARD"
@@ -390,6 +470,7 @@ def _on_line(line: str) -> None:
             "ERR,",
             "OK,PULLOVER",
             "OK,GRADSTOP",
+            "OK,TIMEDPULL",
             "OK,SONAR",
             "OK,DRIVE",
             "OK,AUTO",
@@ -404,6 +485,8 @@ def _on_line(line: str) -> None:
             or line.startswith("ERR,PULLOVER")
             or line.startswith("DONE,GRADSTOP")
             or line.startswith("ERR,GRADSTOP")
+            or line.startswith("DONE,TIMEDPULL")
+            or line.startswith("ERR,TIMEDPULL")
         ):
             try:
                 _get_detection().mark_pullover_done()
@@ -434,11 +517,134 @@ def _snapshot() -> dict[str, Any]:
         snap["pi_control"] = _pi_control
         snap["joystick_ms"] = _joystick_ms
         snap["pullover"] = dict(_state.get("pullover") or PULLOVER_DEFAULTS)
+        snap["timed_pull"] = dict(_state.get("timed_pull") or TIMED_PULL_DEFAULTS)
         snap["indicator"] = dict(_state.get("indicator") or INDICATOR_DEFAULTS)
         snap["log"] = list(_log)
     snap.update(_get_detection().snapshot())
     snap.update(_get_train().snapshot())
     return snap
+
+
+def _persist_dashboard_settings() -> None:
+    """Write current in-memory configurables to global dashboard JSON."""
+    det = _get_detection().get_cfg()
+    with _lock:
+        payload = {
+            "detection": {
+                k: det.get(k)
+                for k in (
+                    "wrong_streak_n",
+                    "confidence_min",
+                    "none_resets_streak",
+                    "correct_resets_streak",
+                    "pullover_side",
+                    "emergency_mode",
+                    "emergency_indicators",
+                    "gradual_stop_ms",
+                    "auto_pullover_enable",
+                    "cooldown_ms",
+                    "disarm_after_pullover",
+                    "process_every_n",
+                    "preview_enable",
+                    "jpeg_quality",
+                )
+            },
+            "pullover": dict(_state.get("pullover") or PULLOVER_DEFAULTS),
+            "timed_pull": dict(_state.get("timed_pull") or TIMED_PULL_DEFAULTS),
+            "indicator": {
+                k: (_state.get("indicator") or INDICATOR_DEFAULTS).get(k)
+                for k in (
+                    "hold",
+                    "stopped_hold",
+                    "blink",
+                    "deadband",
+                    "thr_deadband",
+                    "release",
+                    "auto",
+                )
+            },
+            "drive": {
+                "forward_cap": int(_state.get("forward_cap", DEFAULT_CAP)),
+                "reverse_cap": int(_state.get("reverse_cap", DEFAULT_CAP)),
+                "joystick_ms": int(_joystick_ms),
+            },
+        }
+    try:
+        save_settings(payload)
+    except Exception as exc:
+        _push_log(f"WARN,SETTINGS,SAVE,{exc}")
+
+
+def _apply_saved_settings_to_memory(cfg: dict[str, Any]) -> None:
+    global _joystick_ms
+    det = cfg.get("detection") or {}
+    if det:
+        _get_detection().update_cfg(det)
+    with _lock:
+        if cfg.get("pullover"):
+            _state["pullover"] = dict(PULLOVER_DEFAULTS)
+            _state["pullover"].update(cfg["pullover"])
+        if cfg.get("timed_pull"):
+            _state["timed_pull"] = dict(TIMED_PULL_DEFAULTS)
+            _state["timed_pull"].update(cfg["timed_pull"])
+        if cfg.get("indicator"):
+            ind = dict(INDICATOR_DEFAULTS)
+            ind.update(cfg["indicator"])
+            _state["indicator"] = ind
+        drive = cfg.get("drive") or {}
+        if "forward_cap" in drive:
+            _state["forward_cap"] = int(drive["forward_cap"])
+        if "reverse_cap" in drive:
+            _state["reverse_cap"] = int(drive["reverse_cap"])
+        if "joystick_ms" in drive:
+            _joystick_ms = int(drive["joystick_ms"])
+            _state["joystick_ms"] = _joystick_ms
+
+
+def _push_settings_to_board(c: Rp2040Client) -> None:
+    """Best-effort push saved CFG to RP2040."""
+    with _lock:
+        pull = dict(_state.get("pullover") or PULLOVER_DEFAULTS)
+        tp = dict(_state.get("timed_pull") or TIMED_PULL_DEFAULTS)
+        ind = dict(_state.get("indicator") or INDICATOR_DEFAULTS)
+        fwd = int(_state.get("forward_cap", DEFAULT_CAP))
+        rev = int(_state.get("reverse_cap", DEFAULT_CAP))
+    det = _get_detection().get_cfg()
+    try:
+        c.set_cap("FORWARD", fwd)
+        c.set_cap("REVERSE", rev)
+    except Exception as exc:
+        _push_log(f"WARN,CAP,PUSH,{exc}")
+    try:
+        c.gradstop_set("DURATION", int(det.get("gradual_stop_ms", 2500)))
+    except Exception as exc:
+        _push_log(f"WARN,GRADSTOP,PUSH,{exc}")
+    for key, uart_key in PULLOVER_SET_KEY.items():
+        if key in pull:
+            try:
+                c.pullover_set(uart_key, int(pull[key]))
+            except Exception as exc:
+                _push_log(f"WARN,PULLOVER,PUSH,{key},{exc}")
+    for key, uart_key in TIMED_PULL_SET_KEY.items():
+        if key not in tp:
+            continue
+        try:
+            val = tp[key]
+            if key == "sonar_interrupt":
+                val = 1 if bool(val) else 0
+            c.timedpull_set(uart_key, int(val))
+        except Exception as exc:
+            _push_log(f"WARN,TIMEDPULL,PUSH,{key},{exc}")
+    for key, uart_key in INDICATOR_SET_KEYS.items():
+        if key not in ind:
+            continue
+        try:
+            val = ind[key]
+            if key == "auto":
+                val = 1 if bool(val) else 0
+            c.indicator_set(uart_key, int(val))
+        except Exception as exc:
+            _push_log(f"WARN,INDICATOR,PUSH,{key},{exc}")
 
 
 def _set_uart_ready(ok: bool) -> None:
@@ -812,6 +1018,7 @@ PAGE = r"""<!DOCTYPE html>
   <nav class="tabs" id="tabBar" role="tablist">
     <button type="button" class="tab active" data-tab="sonar">Sonar</button>
     <button type="button" class="tab" data-tab="pullover">Pullover</button>
+    <button type="button" class="tab" data-tab="timedpull">Timed pull</button>
     <button type="button" class="tab" data-tab="detection">Detection</button>
     <button type="button" class="tab" data-tab="indicators">Indicators</button>
     <button type="button" class="tab" data-tab="train">Train</button>
@@ -886,6 +1093,63 @@ PAGE = r"""<!DOCTYPE html>
     </div>
   </div>
 
+  <div class="tab-panel" id="tab-timedpull">
+    <div class="grid">
+      <section class="panel full">
+        <h2>Timed pull (open-loop)</h2>
+        <p class="hint">Creep → turn → straighten → latched STOP. Optional sonar interrupt if any sensor under threshold (default on).</p>
+        <div class="row">
+          <button type="button" id="btnTimedL" class="accent">TIMED LEFT</button>
+          <button type="button" id="btnTimedR" class="accent">TIMED RIGHT</button>
+          <button type="button" id="btnTimedAbort" class="bad">ABORT</button>
+        </div>
+        <div class="row">
+          <label class="chk"><input type="checkbox" id="tpSonar" checked/> Use sonar interrupt</label>
+          <label class="cap">Interrupt distance
+            <input type="range" id="tpInterrupt" min="3" max="80" value="10"/>
+            <span class="capnum"><span id="tpInterruptN">10</span> cm</span>
+          </label>
+        </div>
+        <div class="row">
+          <label class="cap">Creep throttle
+            <input type="range" id="tpCreepPct" min="0" max="40" value="12"/>
+            <span class="capnum"><span id="tpCreepPctN">12</span>%</span>
+          </label>
+          <label class="cap">Creep time
+            <input type="range" id="tpCreepMs" min="0" max="5000" step="50" value="800"/>
+            <span class="capnum"><span id="tpCreepMsN">800</span> ms</span>
+          </label>
+          <label class="cap">Steer
+            <input type="range" id="tpSteer" min="5" max="80" value="35"/>
+            <span class="capnum"><span id="tpSteerN">35</span>%</span>
+          </label>
+        </div>
+        <div class="row">
+          <label class="cap">Turn throttle
+            <input type="range" id="tpTurnThr" min="0" max="40" value="10"/>
+            <span class="capnum"><span id="tpTurnThrN">10</span>%</span>
+          </label>
+          <label class="cap">Turn time
+            <input type="range" id="tpTurnMs" min="100" max="8000" step="50" value="1500"/>
+            <span class="capnum"><span id="tpTurnMsN">1500</span> ms</span>
+          </label>
+          <label class="cap">Straight throttle
+            <input type="range" id="tpStraightThr" min="0" max="40" value="0"/>
+            <span class="capnum"><span id="tpStraightThrN">0</span>%</span>
+          </label>
+          <label class="cap">Straight time
+            <input type="range" id="tpStraightMs" min="0" max="5000" step="50" value="400"/>
+            <span class="capnum"><span id="tpStraightMsN">400</span> ms</span>
+          </label>
+        </div>
+        <div class="row">
+          <button type="button" id="btnApplyTimedCfg" class="accent">Apply timed-pull params</button>
+          <button type="button" id="btnReloadTimedCfg">Reload from board</button>
+        </div>
+      </section>
+    </div>
+  </div>
+
   <div class="tab-panel" id="tab-detection">
     <div class="grid">
       <section class="panel full">
@@ -901,7 +1165,12 @@ PAGE = r"""<!DOCTYPE html>
             <label class="rg-btn" for="detEmergPull">
               <input type="radio" name="detEmergMode" id="detEmergPull" value="PULLOVER"/>
               <span class="rg-mark" aria-hidden="true"></span>
-              <span>Pullover</span>
+              <span>Pullover (sonar)</span>
+            </label>
+            <label class="rg-btn" for="detEmergTimed">
+              <input type="radio" name="detEmergMode" id="detEmergTimed" value="TIMED_PULL"/>
+              <span class="rg-mark" aria-hidden="true"></span>
+              <span>Timed pull</span>
             </label>
           </div>
         </div>
@@ -1245,6 +1514,7 @@ function render(s) {
     `<div class="stat"><span class="k">${k}</span><span class="v">${v}</span></div>`
   ).join("");
   syncPullSliders(p);
+  syncTimedPull(s.timed_pull);
   syncDetCfg(s.detection_cfg);
   syncIndicator(s.indicator);
   const img = $("detPreviewImg");
@@ -1339,10 +1609,11 @@ function syncDetCfg(c) {
   set("detEvery", "detEveryN", c.process_every_n);
   set("detJpeg", "detJpegN", c.jpeg_quality);
   set("detGradMs", "detGradMsN", c.gradual_stop_ms);
-  if (c.emergency_mode && skip !== "detEmergGrad" && skip !== "detEmergPull") {
-    const grad = c.emergency_mode === "GRADUAL_STOP";
-    $("detEmergGrad").checked = grad;
-    $("detEmergPull").checked = !grad;
+  if (c.emergency_mode && skip !== "detEmergGrad" && skip !== "detEmergPull" && skip !== "detEmergTimed") {
+    const em = c.emergency_mode;
+    $("detEmergGrad").checked = em === "GRADUAL_STOP";
+    $("detEmergPull").checked = em === "PULLOVER";
+    if ($("detEmergTimed")) $("detEmergTimed").checked = em === "TIMED_PULL";
   }
   if (c.emergency_indicators && !String(skip || "").startsWith("detInd")) {
     const ei = c.emergency_indicators;
@@ -1372,14 +1643,37 @@ function getEmergInd() {
 }
 
 function syncEmergModeUi() {
-  const grad = getEmergMode() === "GRADUAL_STOP";
+  const mode = getEmergMode();
+  const grad = mode === "GRADUAL_STOP";
   const sideWrap = $("detSideWrap");
   const gradWrap = $("detGradWrap");
   if (sideWrap) sideWrap.style.display = grad ? "none" : "";
   if (gradWrap) gradWrap.style.display = grad ? "" : "none";
-  const name = grad ? "Gradual stop" : "Pullover";
+  const name = grad ? "Gradual stop" : (mode === "TIMED_PULL" ? "Timed pull" : "Pullover");
   $("btnEmergTest").textContent = name + " (test)";
   $("btnEmergAbort").textContent = name + " abort";
+}
+
+function syncTimedPull(tp) {
+  if (!tp) return;
+  const skip = document.activeElement && document.activeElement.id;
+  const set = (id, nid, val) => {
+    if (val === undefined || val === null || skip === id) return;
+    if (!$(id)) return;
+    $(id).value = val;
+    if (nid) $(nid).textContent = val;
+  };
+  if (skip !== "tpSonar" && tp.sonar_interrupt !== undefined) {
+    $("tpSonar").checked = !!tp.sonar_interrupt;
+  }
+  set("tpInterrupt", "tpInterruptN", tp.interrupt_cm);
+  set("tpCreepPct", "tpCreepPctN", tp.creep_pct);
+  set("tpCreepMs", "tpCreepMsN", tp.creep_ms);
+  set("tpSteer", "tpSteerN", tp.steer_pct);
+  set("tpTurnThr", "tpTurnThrN", tp.turn_thr_pct);
+  set("tpTurnMs", "tpTurnMsN", tp.turn_ms);
+  set("tpStraightThr", "tpStraightThrN", tp.straight_thr_pct);
+  set("tpStraightMs", "tpStraightMsN", tp.straight_ms);
 }
 
 function syncIndicator(ind) {
@@ -1537,17 +1831,42 @@ $("btnIndCfg").onclick = () => post("/api/indicator/cfg", {
 });
 $("btnIndReload").onclick = () => post("/api/indicator/cfg/reload");
 $("btnEmergTest").onclick = () => {
-  if (getEmergMode() === "PULLOVER") {
-    return post("/api/pullover/" + ($("detSide").value === "LEFT" ? "left" : "right"));
-  }
+  const mode = getEmergMode();
+  const side = $("detSide").value === "LEFT" ? "left" : "right";
+  if (mode === "PULLOVER") return post("/api/pullover/" + side);
+  if (mode === "TIMED_PULL") return post("/api/timedpull/" + side);
   return post("/api/gradstop");
 };
 $("btnEmergAbort").onclick = () => {
-  if (getEmergMode() === "PULLOVER") {
-    return post("/api/pullover/abort");
-  }
+  const mode = getEmergMode();
+  if (mode === "PULLOVER") return post("/api/pullover/abort");
+  if (mode === "TIMED_PULL") return post("/api/timedpull/abort");
   return post("/api/gradstop/abort");
 };
+
+bindPullLabel("tpInterrupt", "tpInterruptN");
+bindPullLabel("tpCreepPct", "tpCreepPctN");
+bindPullLabel("tpCreepMs", "tpCreepMsN");
+bindPullLabel("tpSteer", "tpSteerN");
+bindPullLabel("tpTurnThr", "tpTurnThrN");
+bindPullLabel("tpTurnMs", "tpTurnMsN");
+bindPullLabel("tpStraightThr", "tpStraightThrN");
+bindPullLabel("tpStraightMs", "tpStraightMsN");
+$("btnTimedL").onclick = () => post("/api/timedpull/left");
+$("btnTimedR").onclick = () => post("/api/timedpull/right");
+$("btnTimedAbort").onclick = () => post("/api/timedpull/abort");
+$("btnApplyTimedCfg").onclick = () => post("/api/timedpull/cfg", {
+  creep_pct: +$("tpCreepPct").value,
+  creep_ms: +$("tpCreepMs").value,
+  steer_pct: +$("tpSteer").value,
+  turn_thr_pct: +$("tpTurnThr").value,
+  turn_ms: +$("tpTurnMs").value,
+  straight_thr_pct: +$("tpStraightThr").value,
+  straight_ms: +$("tpStraightMs").value,
+  sonar_interrupt: $("tpSonar").checked,
+  interrupt_cm: +$("tpInterrupt").value,
+});
+$("btnReloadTimedCfg").onclick = () => post("/api/timedpull/cfg/reload");
 
 function updateTrainEst() {
   const n = Math.round((+$("trainDur").value) * (+$("trainFps").value));
@@ -1787,6 +2106,7 @@ def api_caps():
             _state["reverse_cap"] = rev
             _state["error"] = None
         _push_log(f"OK,CAP F={fwd} R={rev}")
+        _persist_dashboard_settings()
         return jsonify(_snapshot())
     except Exception as exc:
         return _err(exc)
@@ -1879,6 +2199,7 @@ def api_joystick_ms():
             _state["joystick_ms"] = ms
             _state["error"] = None
         _push_log(f"OK,JOYSTICK_MS,{ms}")
+        _persist_dashboard_settings()
         return jsonify(_snapshot())
     except Exception as exc:
         return _err(exc)
@@ -1921,6 +2242,7 @@ def api_pullover_cfg():
             f"{cfg['side']},{cfg['band']},{cfg['front']},"
             f"{cfg['creep']},{cfg['steer']},{cfg['stable']},{cfg['timeout']}"
         )
+        _persist_dashboard_settings()
         return jsonify(_snapshot())
     except Exception as exc:
         return _err(exc)
@@ -1984,6 +2306,7 @@ def api_detection_cfg():
             f"streak={cfg['wrong_streak_n']},side={cfg['pullover_side']},"
             f"grad_ms={cfg.get('gradual_stop_ms')}"
         )
+        _persist_dashboard_settings()
         return jsonify(_snapshot())
     except Exception as exc:
         return _err(exc)
@@ -2254,6 +2577,116 @@ def api_pullover():
         return _err(exc)
 
 
+def _apply_timedpull_cfg(data: dict[str, Any]) -> dict[str, Any]:
+    c = _get_client()
+    if "sonar_interrupt" in data:
+        c.timedpull_set("SONAR", 1 if bool(data["sonar_interrupt"]) else 0)
+    for key, uart_key in TIMED_PULL_SET_KEY.items():
+        if key == "sonar_interrupt" or key not in data:
+            continue
+        lo, hi = TIMED_PULL_CLAMP[key]
+        val = int(data[key])
+        val = max(lo, min(hi, val))
+        c.timedpull_set(uart_key, val)
+    cfg = c.timedpull_cfg()
+    with _lock:
+        _state["timed_pull"] = dict(TIMED_PULL_DEFAULTS)
+        _state["timed_pull"].update(cfg)
+        _state["error"] = None
+        return dict(_state["timed_pull"])
+
+
+def _reload_timedpull_cfg() -> dict[str, Any]:
+    c = _get_client()
+    cfg = c.timedpull_cfg()
+    with _lock:
+        _state["timed_pull"] = dict(TIMED_PULL_DEFAULTS)
+        _state["timed_pull"].update(cfg)
+        _state["error"] = None
+        return dict(_state["timed_pull"])
+
+
+@app.post("/api/timedpull/left")
+@app.post("/api/timedpull/right")
+@app.post("/api/timedpull/abort")
+def api_timedpull():
+    global _pi_control
+    try:
+        saved_ind: Optional[str] = None
+        start_wait = False
+        with _cmd_lock:
+            c = _get_client()
+            try:
+                c.sonar_off()
+            except Exception:
+                pass
+            _ensure_heartbeat()
+            path = request.path
+            if path.endswith("/left"):
+                saved_ind = _apply_emergency_indicators(c, "TIMEDPULL", "LEFT")
+                msg = c.timedpull_left()
+                _pi_control = False
+                start_wait = True
+            elif path.endswith("/right"):
+                saved_ind = _apply_emergency_indicators(c, "TIMEDPULL", "RIGHT")
+                msg = c.timedpull_right()
+                _pi_control = False
+                start_wait = True
+            else:
+                msg = c.timedpull_abort()
+                _get_detection().set_pullover_busy(False)
+        _push_log(msg)
+        if start_wait:
+            threading.Thread(
+                target=_wait_auto_timedpull_done,
+                args=(c, saved_ind),
+                daemon=True,
+                name="timedpull-wait",
+            ).start()
+        with _lock:
+            _state["error"] = None
+            _state["pi_control"] = _pi_control
+        return jsonify(_snapshot())
+    except Exception as exc:
+        return _err(exc)
+
+
+@app.post("/api/timedpull/cfg")
+def api_timedpull_cfg():
+    try:
+        data = request.get_json(force=True, silent=True) or {}
+        with _cmd_lock:
+            cfg = _apply_timedpull_cfg(data)
+        _push_log(
+            "OK,TIMEDPULL,CFG,"
+            f"{cfg.get('creep_pct')},{cfg.get('creep_ms')},{cfg.get('steer_pct')},"
+            f"{cfg.get('turn_thr_pct')},{cfg.get('turn_ms')},"
+            f"{cfg.get('straight_thr_pct')},{cfg.get('straight_ms')},"
+            f"{int(bool(cfg.get('sonar_interrupt')))},{cfg.get('interrupt_cm')}"
+        )
+        _persist_dashboard_settings()
+        return jsonify(_snapshot())
+    except Exception as exc:
+        return _err(exc)
+
+
+@app.post("/api/timedpull/cfg/reload")
+def api_timedpull_cfg_reload():
+    try:
+        with _cmd_lock:
+            cfg = _reload_timedpull_cfg()
+        _push_log(
+            "OK,TIMEDPULL,CFG,"
+            f"{cfg.get('creep_pct')},{cfg.get('creep_ms')},{cfg.get('steer_pct')},"
+            f"{cfg.get('turn_thr_pct')},{cfg.get('turn_ms')},"
+            f"{cfg.get('straight_thr_pct')},{cfg.get('straight_ms')},"
+            f"{int(bool(cfg.get('sonar_interrupt')))},{cfg.get('interrupt_cm')}"
+        )
+        return jsonify(_snapshot())
+    except Exception as exc:
+        return _err(exc)
+
+
 def _apply_indicator_cfg(data: dict[str, Any]) -> dict[str, Any]:
     c = _get_client()
     if "auto" in data:
@@ -2327,6 +2760,7 @@ def api_indicator_cfg():
             f"{cfg['deadband']},{cfg['thr_deadband']},{cfg['release']},"
             f"{int(cfg['auto'])}"
         )
+        _persist_dashboard_settings()
         return jsonify(_snapshot())
     except Exception as exc:
         return _err(exc)
@@ -2452,14 +2886,22 @@ def main() -> None:
         pass
 
     try:
-        _get_client()
+        saved = load_settings()
+        _apply_saved_settings_to_memory(saved)
+        print("Dashboard settings loaded from JSON.")
+    except Exception as exc:
+        print(f"WARN: dashboard settings load failed: {exc}", file=sys.stderr)
+
+    try:
+        c = _get_client()
         _set_uart_ready(True)
         _start_status_poller()
         try:
-            _reload_pullover_cfg()
-            print("Pullover CFG loaded from board.")
+            with _cmd_lock:
+                _push_settings_to_board(c)
+            print("Board CFG pushed from dashboard settings.")
         except Exception as exc:
-            print(f"WARN: PULLOVER,CFG? failed: {exc}", file=sys.stderr)
+            print(f"WARN: board CFG push failed: {exc}", file=sys.stderr)
         print(f"UART open. UI: http://0.0.0.0:{PORT}/")
         print("LEDs: green=ready yellow=armed red=wrong/pullover")
     except Exception as exc:

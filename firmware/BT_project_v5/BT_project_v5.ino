@@ -41,6 +41,8 @@
 //   GRADSTOP,ABORT
 //   GRADSTOP,CFG?
 //   GRADSTOP,SET,DURATION,2500
+//   TIMEDPULL,LEFT|RIGHT|ABORT|CFG?
+//   TIMEDPULL,SET,<KEY>,<val>  // creep/turn/straight + SONAR + INTERRUPT_CM
 //   INDICATOR,LEFT|RIGHT|HAZARD|OFF
 //   INDICATOR,?
 //   INDICATOR,CFG?
@@ -149,6 +151,20 @@ uint32_t gradStopDurationMs = 2500;
 uint32_t gradStopStartMs = 0;
 int gradStopStartThrottle = RC_NEUTRAL;
 
+// Timed pull (open-loop LEFT/RIGHT sequence; optional sonar interrupt)
+int timedPullCreepPct = 12;
+uint32_t timedPullCreepMs = 800;
+int timedPullSteerPct = 35;
+int timedPullTurnThrPct = 10;
+uint32_t timedPullTurnMs = 1500;
+int timedPullStraightThrPct = 0;
+uint32_t timedPullStraightMs = 400;
+bool timedPullSonarInterrupt = true;
+int timedPullInterruptCm = 10;
+int timedPullSide = 0;  // -1 left, +1 right
+uint8_t timedPullPhase = 0;  // 0 creep, 1 turn, 2 straighten, 3 done
+uint32_t timedPullPhaseStartMs = 0;
+
 // Serial receive buffer
 const size_t COMMAND_BUFFER_SIZE = 64;
 
@@ -202,7 +218,8 @@ enum ControlMode {
   MODE_AUTO,
   MODE_OVERRIDE,
   MODE_PULLOVER,
-  MODE_GRADSTOP
+  MODE_GRADSTOP,
+  MODE_TIMEDPULL
 };
 
 ControlMode mode = MODE_MANUAL;
@@ -578,7 +595,7 @@ bool startPullover(int side) {
   if (mode == MODE_OVERRIDE) {
     return false;
   }
-  if (mode == MODE_GRADSTOP) {
+  if (mode == MODE_GRADSTOP || mode == MODE_TIMEDPULL) {
     return false;
   }
   if (!rcOK) {
@@ -588,6 +605,7 @@ bool startPullover(int side) {
   cancelDrive();
   clearOverrideState();
   cancelGradStop();
+  cancelTimedPull();
   pulloverSide = (PulloverSide)side;
   pulloverStartMs = millis();
   pulloverStableStartMs = 0;
@@ -696,7 +714,7 @@ bool startGradStop() {
   if (mode == MODE_OVERRIDE) {
     return false;
   }
-  if (mode == MODE_PULLOVER || mode == MODE_GRADSTOP) {
+  if (mode == MODE_PULLOVER || mode == MODE_GRADSTOP || mode == MODE_TIMEDPULL) {
     return false;
   }
   if (!rcOK) {
@@ -708,6 +726,7 @@ bool startGradStop() {
   cancelDrive();
   clearOverrideState();
   cancelPullover();
+  cancelTimedPull();
 
   gradStopStartThrottle = constrain(startThr, RC_MIN, RC_MAX);
   gradStopStartMs = millis();
@@ -756,6 +775,160 @@ void updateGradStop() {
 
   steerOutput = RC_NEUTRAL;
   throttleOutput = constrain((int)thr, RC_MIN, RC_MAX);
+  steeringServo.writeMicroseconds(steerOutput);
+  throttleESC.writeMicroseconds(throttleOutput);
+}
+
+// ---------------- TIMED PULL (TIMEDPULL) ---------------------
+
+int timedPullThrottlePulse(int pct) {
+  pct = constrain(pct, 0, 40);
+  int forwardOutput = RC_NEUTRAL + (RC_MAX - RC_NEUTRAL) * pct / 100;
+  if (REVERSE_THROTTLE) {
+    return RC_NEUTRAL - (RC_NEUTRAL - RC_MIN) * pct / 100;
+  }
+  return forwardOutput;
+}
+
+void cancelTimedPull() {
+  timedPullSide = 0;
+  timedPullPhase = 0;
+  timedPullPhaseStartMs = 0;
+  sonarDisableAll();
+}
+
+void finishTimedPullLatched() {
+  cancelTimedPull();
+  emergencyStop();
+  Serial1.println("DONE,TIMEDPULL");
+}
+
+void timedPullSonarFault() {
+  cancelTimedPull();
+  emergencyStop();
+  Serial1.println("ERR,TIMEDPULL,SONAR");
+}
+
+void timedPullAbortByPi() {
+  cancelTimedPull();
+  mode = MODE_MANUAL;
+  armed = false;
+  neutralStartMs = 0;
+  setNeutral();
+  Serial1.println("ERR,TIMEDPULL,ABORT");
+}
+
+bool timedPullSonarTooClose() {
+  if (!timedPullSonarInterrupt) {
+    return false;
+  }
+  int f = sonars[SONAR_FRONT].distanceCm;
+  int l = sonars[SONAR_LEFT].distanceCm;
+  int r = sonars[SONAR_RIGHT].distanceCm;
+  if (f > 0 && f < timedPullInterruptCm) return true;
+  if (l > 0 && l < timedPullInterruptCm) return true;
+  if (r > 0 && r < timedPullInterruptCm) return true;
+  return false;
+}
+
+bool startTimedPull(int sideSign) {
+  if (stopLatched) {
+    return false;
+  }
+  if (mode == MODE_OVERRIDE || mode == MODE_PULLOVER ||
+      mode == MODE_GRADSTOP || mode == MODE_TIMEDPULL) {
+    return false;
+  }
+  if (!rcOK) {
+    return false;
+  }
+
+  cancelDrive();
+  clearOverrideState();
+  cancelPullover();
+  cancelGradStop();
+
+  timedPullSide = (sideSign < 0) ? -1 : 1;
+  timedPullPhase = 0;
+  timedPullPhaseStartMs = millis();
+  lastPiHeartbeatMs = millis();
+  mode = MODE_TIMEDPULL;
+  armed = true;
+  neutralStartMs = 0;
+
+  if (timedPullSonarInterrupt) {
+    sonarEnableAll();
+    sonarDiagContinuous = true;
+    sonarDiagUntilMs = 0;
+  } else {
+    sonarDisableAll();
+  }
+
+  setNeutral();
+  return true;
+}
+
+void updateTimedPull() {
+  uint32_t nowMs = millis();
+
+  if ((uint32_t)(nowMs - lastPiHeartbeatMs) > PI_HEARTBEAT_TIMEOUT_MS) {
+    cancelTimedPull();
+    emergencyStop();
+    Serial1.println("ERR,PI_TIMEOUT");
+    return;
+  }
+
+  if (!rcOK) {
+    cancelTimedPull();
+    emergencyStop();
+    Serial1.println("ERR,RC_LOST");
+    return;
+  }
+
+  if (timedPullSonarTooClose()) {
+    timedPullSonarFault();
+    return;
+  }
+
+  int steerAngle = 0;
+  int thrPct = 0;
+  uint32_t phaseMs = 0;
+
+  if (timedPullPhase == 0) {
+    phaseMs = timedPullCreepMs;
+    thrPct = timedPullCreepPct;
+    steerAngle = 0;
+  } else if (timedPullPhase == 1) {
+    phaseMs = timedPullTurnMs;
+    thrPct = timedPullTurnThrPct;
+    steerAngle = timedPullSide * timedPullSteerPct;
+  } else if (timedPullPhase == 2) {
+    phaseMs = timedPullStraightMs;
+    thrPct = timedPullStraightThrPct;
+    steerAngle = 0;
+  } else {
+    finishTimedPullLatched();
+    return;
+  }
+
+  if ((uint32_t)(nowMs - timedPullPhaseStartMs) >= phaseMs) {
+    timedPullPhase++;
+    timedPullPhaseStartMs = nowMs;
+    if (timedPullPhase >= 3) {
+      finishTimedPullLatched();
+      return;
+    }
+    if (timedPullPhase == 1) {
+      thrPct = timedPullTurnThrPct;
+      steerAngle = timedPullSide * timedPullSteerPct;
+    } else {
+      thrPct = timedPullStraightThrPct;
+      steerAngle = 0;
+    }
+  }
+
+  steerOutput = mapSteeringAngle(steerAngle);
+  throttleOutput = constrain(timedPullThrottlePulse(thrPct), RC_MIN, RC_MAX);
   steeringServo.writeMicroseconds(steerOutput);
   throttleESC.writeMicroseconds(throttleOutput);
 }
@@ -900,6 +1073,7 @@ void enterPiOverride() {
   clearOverrideState();
   cancelPullover();
   cancelGradStop();
+  cancelTimedPull();
   mode = MODE_OVERRIDE;
   armed = false;
   neutralStartMs = 0;
@@ -928,6 +1102,7 @@ void enterManualDisarmed() {
   clearOverrideState();
   cancelPullover();
   cancelGradStop();
+  cancelTimedPull();
   setNeutral();
 }
 
@@ -940,6 +1115,7 @@ void emergencyStop() {
   clearOverrideState();
   cancelPullover();
   cancelGradStop();
+  cancelTimedPull();
   setNeutral();
 }
 
@@ -1002,6 +1178,7 @@ const char* modeName() {
   if (mode == MODE_OVERRIDE) return "OVERRIDE";
   if (mode == MODE_PULLOVER) return "PULLOVER";
   if (mode == MODE_GRADSTOP) return "GRADSTOP";
+  if (mode == MODE_TIMEDPULL) return "TIMEDPULL";
   return mode == MODE_AUTO ? "AUTO" : "MANUAL";
 }
 
@@ -1030,7 +1207,8 @@ void sendStatus() {
   Serial1.print(',');
   Serial1.print(reverseCap);
   Serial1.print(',');
-  Serial1.print((driveActive || overrideDriveActive || mode == MODE_PULLOVER || mode == MODE_GRADSTOP) ? 1 : 0);
+  Serial1.print((driveActive || overrideDriveActive || mode == MODE_PULLOVER ||
+                 mode == MODE_GRADSTOP || mode == MODE_TIMEDPULL) ? 1 : 0);
   Serial1.print(',');
   Serial1.println(millis());
 }
@@ -1320,6 +1498,9 @@ void handleCommand(char* line) {
     if (mode == MODE_GRADSTOP) {
       cancelGradStop();
     }
+    if (mode == MODE_TIMEDPULL) {
+      cancelTimedPull();
+    }
     piEmergencyStop();
     Serial1.println("OK,STOP");
     return;
@@ -1330,6 +1511,9 @@ void handleCommand(char* line) {
     }
     if (mode == MODE_GRADSTOP) {
       cancelGradStop();
+    }
+    if (mode == MODE_TIMEDPULL) {
+      cancelTimedPull();
     }
     piEmergencyStop();
     Serial1.println("OK,ESTOP");
@@ -1349,6 +1533,14 @@ void handleCommand(char* line) {
       gradStopAbortByPi();
     } else {
       Serial1.println("OK,GRADSTOP,ABORT");
+    }
+    return;
+  }
+  if (strcmp(line, "TIMEDPULL,ABORT") == 0) {
+    if (mode == MODE_TIMEDPULL) {
+      timedPullAbortByPi();
+    } else {
+      Serial1.println("OK,TIMEDPULL,ABORT");
     }
     return;
   }
@@ -1598,6 +1790,10 @@ void handleCommand(char* line) {
       Serial1.println("ERR,GRADSTOP,ACTIVE");
       return;
     }
+    if (mode == MODE_TIMEDPULL) {
+      Serial1.println("ERR,TIMEDPULL,ACTIVE");
+      return;
+    }
     int side =
         (strcmp(line, "PULLOVER,LEFT") == 0) ? (int)PULL_LEFT : (int)PULL_RIGHT;
     if (!startPullover(side)) {
@@ -1659,11 +1855,149 @@ void handleCommand(char* line) {
       Serial1.println("ERR,GRADSTOP,ACTIVE");
       return;
     }
+    if (mode == MODE_TIMEDPULL) {
+      Serial1.println("ERR,TIMEDPULL,ACTIVE");
+      return;
+    }
     if (!startGradStop()) {
       Serial1.println("ERR,GRADSTOP,NOT_READY");
       return;
     }
     Serial1.println("OK,GRADSTOP");
+    return;
+  }
+
+  // ---------------- TIMED PULL ------------------------------
+
+  if (strcmp(line, "TIMEDPULL,CFG?") == 0) {
+    Serial1.print("OK,TIMEDPULL,CFG,");
+    Serial1.print(timedPullCreepPct);
+    Serial1.print(',');
+    Serial1.print(timedPullCreepMs);
+    Serial1.print(',');
+    Serial1.print(timedPullSteerPct);
+    Serial1.print(',');
+    Serial1.print(timedPullTurnThrPct);
+    Serial1.print(',');
+    Serial1.print(timedPullTurnMs);
+    Serial1.print(',');
+    Serial1.print(timedPullStraightThrPct);
+    Serial1.print(',');
+    Serial1.print(timedPullStraightMs);
+    Serial1.print(',');
+    Serial1.print(timedPullSonarInterrupt ? 1 : 0);
+    Serial1.print(',');
+    Serial1.println(timedPullInterruptCm);
+    return;
+  }
+
+  if (strncmp(line, "TIMEDPULL,SET,", 14) == 0) {
+    if (mode == MODE_TIMEDPULL) {
+      Serial1.println("ERR,TIMEDPULL,ACTIVE");
+      return;
+    }
+    char* rest = line + 14;
+    char* comma = strchr(rest, ',');
+    if (comma == NULL || comma == rest || *(comma + 1) == '\0') {
+      Serial1.println("ERR,TIMEDPULL,SET_FORMAT");
+      return;
+    }
+    *comma = '\0';
+    const char* key = rest;
+    long val = 0;
+    if (!parseLongStrict(comma + 1, val)) {
+      Serial1.println("ERR,TIMEDPULL,SET_FORMAT");
+      return;
+    }
+
+    if (strcmp(key, "CREEP_PCT") == 0) {
+      if (val < 0 || val > 40) {
+        Serial1.println("ERR,TIMEDPULL,SET_RANGE");
+        return;
+      }
+      timedPullCreepPct = (int)val;
+    } else if (strcmp(key, "CREEP_MS") == 0) {
+      if (val < 0 || val > 10000) {
+        Serial1.println("ERR,TIMEDPULL,SET_RANGE");
+        return;
+      }
+      timedPullCreepMs = (uint32_t)val;
+    } else if (strcmp(key, "STEER_PCT") == 0) {
+      if (val < 5 || val > 80) {
+        Serial1.println("ERR,TIMEDPULL,SET_RANGE");
+        return;
+      }
+      timedPullSteerPct = (int)val;
+    } else if (strcmp(key, "TURN_THR_PCT") == 0) {
+      if (val < 0 || val > 40) {
+        Serial1.println("ERR,TIMEDPULL,SET_RANGE");
+        return;
+      }
+      timedPullTurnThrPct = (int)val;
+    } else if (strcmp(key, "TURN_MS") == 0) {
+      if (val < 100 || val > 15000) {
+        Serial1.println("ERR,TIMEDPULL,SET_RANGE");
+        return;
+      }
+      timedPullTurnMs = (uint32_t)val;
+    } else if (strcmp(key, "STRAIGHT_THR_PCT") == 0) {
+      if (val < 0 || val > 40) {
+        Serial1.println("ERR,TIMEDPULL,SET_RANGE");
+        return;
+      }
+      timedPullStraightThrPct = (int)val;
+    } else if (strcmp(key, "STRAIGHT_MS") == 0) {
+      if (val < 0 || val > 10000) {
+        Serial1.println("ERR,TIMEDPULL,SET_RANGE");
+        return;
+      }
+      timedPullStraightMs = (uint32_t)val;
+    } else if (strcmp(key, "SONAR") == 0) {
+      if (val != 0 && val != 1) {
+        Serial1.println("ERR,TIMEDPULL,SET_RANGE");
+        return;
+      }
+      timedPullSonarInterrupt = (val == 1);
+    } else if (strcmp(key, "INTERRUPT_CM") == 0) {
+      if (val < 3 || val > 80) {
+        Serial1.println("ERR,TIMEDPULL,SET_RANGE");
+        return;
+      }
+      timedPullInterruptCm = (int)val;
+    } else {
+      Serial1.println("ERR,TIMEDPULL,SET_KEY");
+      return;
+    }
+    Serial1.print("OK,TIMEDPULL,SET,");
+    Serial1.print(key);
+    Serial1.print(',');
+    Serial1.println(val);
+    return;
+  }
+
+  if (strcmp(line, "TIMEDPULL,LEFT") == 0 || strcmp(line, "TIMEDPULL,RIGHT") == 0) {
+    if (mode == MODE_OVERRIDE) {
+      Serial1.println("ERR,OVERRIDE_ACTIVE");
+      return;
+    }
+    if (mode == MODE_PULLOVER) {
+      Serial1.println("ERR,PULLOVER,ACTIVE");
+      return;
+    }
+    if (mode == MODE_GRADSTOP) {
+      Serial1.println("ERR,GRADSTOP,ACTIVE");
+      return;
+    }
+    if (mode == MODE_TIMEDPULL) {
+      Serial1.println("ERR,TIMEDPULL,ACTIVE");
+      return;
+    }
+    int sideSign = (strcmp(line, "TIMEDPULL,LEFT") == 0) ? -1 : 1;
+    if (!startTimedPull(sideSign)) {
+      Serial1.println("ERR,TIMEDPULL,NOT_READY");
+      return;
+    }
+    Serial1.println(sideSign < 0 ? "OK,TIMEDPULL,LEFT" : "OK,TIMEDPULL,RIGHT");
     return;
   }
 
@@ -1679,6 +2013,9 @@ void handleCommand(char* line) {
     }
     if (mode == MODE_GRADSTOP) {
       cancelGradStop();
+    }
+    if (mode == MODE_TIMEDPULL) {
+      cancelTimedPull();
     }
     enterManualDisarmed();
 
@@ -1699,6 +2036,10 @@ void handleCommand(char* line) {
     }
     if (mode == MODE_GRADSTOP) {
       Serial1.println("ERR,GRADSTOP,ACTIVE");
+      return;
+    }
+    if (mode == MODE_TIMEDPULL) {
+      Serial1.println("ERR,TIMEDPULL,ACTIVE");
       return;
     }
     if (!armed || !rcOK || !throttleIsNeutral()) {
@@ -1951,7 +2292,7 @@ void updateControl() {
 
   // Pi loss during Pi-controlled modes causes a LATCHED stop.
   if (mode == MODE_AUTO || mode == MODE_OVERRIDE || mode == MODE_PULLOVER ||
-      mode == MODE_GRADSTOP) {
+      mode == MODE_GRADSTOP || mode == MODE_TIMEDPULL) {
     if ((uint32_t)(nowMs - lastPiHeartbeatMs) > PI_HEARTBEAT_TIMEOUT_MS) {
       emergencyStop();
       Serial1.println("ERR,PI_TIMEOUT");
@@ -1966,6 +2307,11 @@ void updateControl() {
 
   if (mode == MODE_GRADSTOP) {
     updateGradStop();
+    return;
+  }
+
+  if (mode == MODE_TIMEDPULL) {
+    updateTimedPull();
     return;
   }
 

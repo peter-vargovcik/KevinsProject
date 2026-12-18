@@ -278,6 +278,7 @@ Browser: `http://kevin-car.local:8088/` (home fallback `http://192.168.1.152:808
 - **GRADSTOP** — RP2040 ramps throttle to neutral then latches STOP (`RESET` to clear). UART: `GRADSTOP` / `GRADSTOP,ABORT` / `GRADSTOP,CFG?` / `GRADSTOP,SET,DURATION,2500`
 - **Indicators** tab — Left / Right / Hazards / Off + auto hold/blink tunables (RP2040 GP6/GP7). Detection **Emergency indicators**: HAZARD (default) / SIDE / OFF / KEEP
 - **Timed pull** — open-loop LEFT/RIGHT emergency (creep→turn→straighten→latched STOP); optional sonar interrupt (default on). Detection mode `TIMED_PULL`
+- **Grad stop** tab — ramp duration configurable + run/abort (`GRADSTOP`); same manoeuvre as Detection gradual stop; persisted in dashboard JSON
 - **Global dashboard JSON** — `/home/pi/KevinsProject/data/dashboard_settings.json` persists all Apply settings across restarts
 - Wiring: [docs/Indicators_Wiring.md](docs/Indicators_Wiring.md)
 - **Train tab** → CSI live preview + configurable burst capture → **Download frwrd/rvrs/Contrl** (or all) → Teachable Machine on laptop → **Upload model to Pi** (`/api/train/dataset/<class>.zip`, `/api/train/model/upload`)

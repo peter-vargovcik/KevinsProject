@@ -142,6 +142,11 @@ TIMED_PULL_CLAMP = {
     "interrupt_cm": (3, 80),
 }
 
+GRADUAL_STOP_DEFAULTS: dict[str, Any] = dict(
+    DASHBOARD_DEFAULTS.get("gradual_stop") or {"duration_ms": 2500}
+)
+GRADUAL_STOP_CLAMP = {"duration_ms": (500, 10000)}
+
 _lock = threading.Lock()
 _state: dict[str, Any] = {
     "front": -1,
@@ -166,6 +171,7 @@ _state: dict[str, Any] = {
     "joystick_ms": DEFAULT_JOYSTICK_MS,
     "pullover": dict(PULLOVER_DEFAULTS),
     "timed_pull": dict(TIMED_PULL_DEFAULTS),
+    "gradual_stop": dict(GRADUAL_STOP_DEFAULTS),
     "indicator": dict(INDICATOR_DEFAULTS),
     "uart_ready": False,
     "last_event": "",
@@ -518,6 +524,7 @@ def _snapshot() -> dict[str, Any]:
         snap["joystick_ms"] = _joystick_ms
         snap["pullover"] = dict(_state.get("pullover") or PULLOVER_DEFAULTS)
         snap["timed_pull"] = dict(_state.get("timed_pull") or TIMED_PULL_DEFAULTS)
+        snap["gradual_stop"] = dict(_state.get("gradual_stop") or GRADUAL_STOP_DEFAULTS)
         snap["indicator"] = dict(_state.get("indicator") or INDICATOR_DEFAULTS)
         snap["log"] = list(_log)
     snap.update(_get_detection().snapshot())
@@ -551,6 +558,7 @@ def _persist_dashboard_settings() -> None:
             },
             "pullover": dict(_state.get("pullover") or PULLOVER_DEFAULTS),
             "timed_pull": dict(_state.get("timed_pull") or TIMED_PULL_DEFAULTS),
+            "gradual_stop": dict(_state.get("gradual_stop") or GRADUAL_STOP_DEFAULTS),
             "indicator": {
                 k: (_state.get("indicator") or INDICATOR_DEFAULTS).get(k)
                 for k in (
@@ -587,6 +595,9 @@ def _apply_saved_settings_to_memory(cfg: dict[str, Any]) -> None:
         if cfg.get("timed_pull"):
             _state["timed_pull"] = dict(TIMED_PULL_DEFAULTS)
             _state["timed_pull"].update(cfg["timed_pull"])
+        if cfg.get("gradual_stop"):
+            _state["gradual_stop"] = dict(GRADUAL_STOP_DEFAULTS)
+            _state["gradual_stop"].update(cfg["gradual_stop"])
         if cfg.get("indicator"):
             ind = dict(INDICATOR_DEFAULTS)
             ind.update(cfg["indicator"])
@@ -599,6 +610,15 @@ def _apply_saved_settings_to_memory(cfg: dict[str, Any]) -> None:
         if "joystick_ms" in drive:
             _joystick_ms = int(drive["joystick_ms"])
             _state["joystick_ms"] = _joystick_ms
+    # Keep detection gradual_stop_ms aligned with gradual_stop section
+    gs = (cfg.get("gradual_stop") or {}).get("duration_ms")
+    if gs is not None:
+        _get_detection().update_cfg({"gradual_stop_ms": int(gs)})
+    elif (cfg.get("detection") or {}).get("gradual_stop_ms") is not None:
+        with _lock:
+            _state["gradual_stop"] = {
+                "duration_ms": int(cfg["detection"]["gradual_stop_ms"])
+            }
 
 
 def _push_settings_to_board(c: Rp2040Client) -> None:
@@ -616,7 +636,13 @@ def _push_settings_to_board(c: Rp2040Client) -> None:
     except Exception as exc:
         _push_log(f"WARN,CAP,PUSH,{exc}")
     try:
-        c.gradstop_set("DURATION", int(det.get("gradual_stop_ms", 2500)))
+        with _lock:
+            gs_ms = int(
+                (_state.get("gradual_stop") or GRADUAL_STOP_DEFAULTS).get(
+                    "duration_ms", det.get("gradual_stop_ms", 2500)
+                )
+            )
+        c.gradstop_set("DURATION", gs_ms)
     except Exception as exc:
         _push_log(f"WARN,GRADSTOP,PUSH,{exc}")
     for key, uart_key in PULLOVER_SET_KEY.items():
@@ -1019,6 +1045,7 @@ PAGE = r"""<!DOCTYPE html>
     <button type="button" class="tab active" data-tab="sonar">Sonar</button>
     <button type="button" class="tab" data-tab="pullover">Pullover</button>
     <button type="button" class="tab" data-tab="timedpull">Timed pull</button>
+    <button type="button" class="tab" data-tab="gradstop">Grad stop</button>
     <button type="button" class="tab" data-tab="detection">Detection</button>
     <button type="button" class="tab" data-tab="indicators">Indicators</button>
     <button type="button" class="tab" data-tab="train">Train</button>
@@ -1088,6 +1115,29 @@ PAGE = r"""<!DOCTYPE html>
         <div class="row">
           <button type="button" id="btnApplyPullCfg" class="accent">Apply pullover params</button>
           <button type="button" id="btnReloadPullCfg">Reload from board</button>
+        </div>
+      </section>
+    </div>
+  </div>
+
+  <div class="tab-panel" id="tab-gradstop">
+    <div class="grid">
+      <section class="panel full">
+        <h2>Gradual stop</h2>
+        <p class="hint">Ramp throttle to neutral over the duration, then latched STOP (use RESET to clear). Same manoeuvre as Detection emergency “Gradual stop”.</p>
+        <div class="row">
+          <button type="button" id="btnGradRun" class="accent">GRADUAL STOP</button>
+          <button type="button" id="btnGradAbort" class="bad">ABORT</button>
+        </div>
+        <div class="row">
+          <label class="cap">Ramp duration
+            <input type="range" id="gsDur" min="500" max="10000" step="100" value="2500"/>
+            <span class="capnum"><span id="gsDurN">2500</span> ms</span>
+          </label>
+        </div>
+        <div class="row">
+          <button type="button" id="btnApplyGradCfg" class="accent">Apply gradual-stop params</button>
+          <button type="button" id="btnReloadGradCfg">Reload from board</button>
         </div>
       </section>
     </div>
@@ -1515,6 +1565,7 @@ function render(s) {
   ).join("");
   syncPullSliders(p);
   syncTimedPull(s.timed_pull);
+  syncGradStop(s.gradual_stop, s.detection_cfg);
   syncDetCfg(s.detection_cfg);
   syncIndicator(s.indicator);
   const img = $("detPreviewImg");
@@ -1674,6 +1725,17 @@ function syncTimedPull(tp) {
   set("tpTurnMs", "tpTurnMsN", tp.turn_ms);
   set("tpStraightThr", "tpStraightThrN", tp.straight_thr_pct);
   set("tpStraightMs", "tpStraightMsN", tp.straight_ms);
+}
+
+function syncGradStop(gs, det) {
+  const skip = document.activeElement && document.activeElement.id;
+  let ms = gs && gs.duration_ms;
+  if (ms === undefined && det) ms = det.gradual_stop_ms;
+  if (ms === undefined || skip === "gsDur") return;
+  if ($("gsDur")) {
+    $("gsDur").value = ms;
+    $("gsDurN").textContent = ms;
+  }
 }
 
 function syncIndicator(ind) {
@@ -1867,6 +1929,14 @@ $("btnApplyTimedCfg").onclick = () => post("/api/timedpull/cfg", {
   interrupt_cm: +$("tpInterrupt").value,
 });
 $("btnReloadTimedCfg").onclick = () => post("/api/timedpull/cfg/reload");
+
+bindPullLabel("gsDur", "gsDurN");
+$("btnGradRun").onclick = () => post("/api/gradstop");
+$("btnGradAbort").onclick = () => post("/api/gradstop/abort");
+$("btnApplyGradCfg").onclick = () => post("/api/gradstop/cfg", {
+  duration_ms: +$("gsDur").value,
+});
+$("btnReloadGradCfg").onclick = () => post("/api/gradstop/cfg/reload");
 
 function updateTrainEst() {
   const n = Math.round((+$("trainDur").value) * (+$("trainFps").value));
@@ -2297,7 +2367,10 @@ def api_detection_cfg():
         try:
             with _cmd_lock:
                 c = _get_client()
-                c.gradstop_set("DURATION", int(cfg.get("gradual_stop_ms", 2500)))
+                ms = int(cfg.get("gradual_stop_ms", 2500))
+                c.gradstop_set("DURATION", ms)
+            with _lock:
+                _state["gradual_stop"] = {"duration_ms": ms}
         except Exception as exc:
             _push_log(f"WARN,GRADSTOP,SET,{exc}")
         _push_log(
@@ -2312,6 +2385,40 @@ def api_detection_cfg():
         return _err(exc)
 
 
+def _gradstop_duration_ms() -> int:
+    with _lock:
+        gs = _state.get("gradual_stop") or GRADUAL_STOP_DEFAULTS
+        if "duration_ms" in gs:
+            return int(gs["duration_ms"])
+    return int(_get_detection().get_cfg().get("gradual_stop_ms", 2500))
+
+
+def _apply_gradstop_cfg(data: dict[str, Any]) -> dict[str, Any]:
+    c = _get_client()
+    lo, hi = GRADUAL_STOP_CLAMP["duration_ms"]
+    ms = int(data.get("duration_ms", _gradstop_duration_ms()))
+    ms = max(lo, min(hi, ms))
+    c.gradstop_set("DURATION", ms)
+    cfg = c.gradstop_cfg()
+    duration = int(cfg.get("duration_ms", ms))
+    with _lock:
+        _state["gradual_stop"] = {"duration_ms": duration}
+        _state["error"] = None
+    _get_detection().update_cfg({"gradual_stop_ms": duration})
+    return {"duration_ms": duration}
+
+
+def _reload_gradstop_cfg() -> dict[str, Any]:
+    c = _get_client()
+    cfg = c.gradstop_cfg()
+    duration = int(cfg.get("duration_ms", 2500))
+    with _lock:
+        _state["gradual_stop"] = {"duration_ms": duration}
+        _state["error"] = None
+    _get_detection().update_cfg({"gradual_stop_ms": duration})
+    return {"duration_ms": duration}
+
+
 @app.post("/api/gradstop")
 def api_gradstop():
     try:
@@ -2324,8 +2431,7 @@ def api_gradstop():
                 pass
             _ensure_heartbeat()
             try:
-                ms = int(_get_detection().get_cfg().get("gradual_stop_ms", 2500))
-                c.gradstop_set("DURATION", ms)
+                c.gradstop_set("DURATION", _gradstop_duration_ms())
             except Exception as exc:
                 _push_log(f"WARN,GRADSTOP,SET,{exc}")
             saved_ind = _apply_emergency_indicators(c, "GRADSTOP", "RIGHT")
@@ -2350,6 +2456,30 @@ def api_gradstop_abort():
             msg = c.gradstop_abort()
         _push_log(msg)
         _get_detection().set_pullover_busy(False)
+        return jsonify(_snapshot())
+    except Exception as exc:
+        return _err(exc)
+
+
+@app.post("/api/gradstop/cfg")
+def api_gradstop_cfg():
+    try:
+        data = request.get_json(force=True, silent=True) or {}
+        with _cmd_lock:
+            cfg = _apply_gradstop_cfg(data)
+        _push_log(f"OK,GRADSTOP,CFG,{cfg['duration_ms']}")
+        _persist_dashboard_settings()
+        return jsonify(_snapshot())
+    except Exception as exc:
+        return _err(exc)
+
+
+@app.post("/api/gradstop/cfg/reload")
+def api_gradstop_cfg_reload():
+    try:
+        with _cmd_lock:
+            cfg = _reload_gradstop_cfg()
+        _push_log(f"OK,GRADSTOP,CFG,{cfg['duration_ms']}")
         return jsonify(_snapshot())
     except Exception as exc:
         return _err(exc)

@@ -54,6 +54,9 @@ DEFAULTS: dict[str, Any] = {
         "sonar_interrupt": True,
         "interrupt_cm": 10,
     },
+    "gradual_stop": {
+        "duration_ms": 2500,
+    },
     "indicator": {
         "hold": 2000,
         "stopped_hold": 500,

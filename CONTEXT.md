@@ -57,6 +57,7 @@ Settings: `data/dashboard_settings.json` on Pi (example in repo); load at `sonar
 - [x] HC-SR04 fail-closed filter + blind watchdog; default front stop 40 cm
 - [x] Dashboard cards: description, slider, number box; sonar-safety knobs on Sonar / Pullover / Timed pull
 - [x] Plots tab: configurable live traces for monitoring, debugging, and health check
+- [x] Sonar hold covers the 3-sensor ping cycle; repeated close approaches are no longer locked out by spike reject
 
 ## Status 2026-12-18
 

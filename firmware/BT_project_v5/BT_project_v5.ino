@@ -147,7 +147,7 @@ int pulloverSteerMax = 28;               // % steer toward wall
 uint32_t pulloverTimeoutMs = 15000;
 uint32_t pulloverStableMs = 400;
 int sonarBlindMs = 200;                  // no valid reading → STOP
-int sonarHoldMs = 120;                   // keep last good after a miss
+int sonarHoldMs = 250;                   // keep last good after a miss
 int sonarSpikeCm = 40;                   // reject single jump
 int sonarSlowCm = 20;                    // slow zone beyond front stop
 int sonarSlowPct = 50;                   // creep % of normal in slow zone
@@ -340,15 +340,17 @@ struct SonarSensor {
   int filteredMinCm;
   uint32_t lastValidMs;
   bool hasAccepted;
+  int pendingSpikeCm;
+  uint8_t pendingSpikeN;
 };
 
 SonarSensor sonars[SONAR_COUNT] = {
   {SONAR_FRONT_TRIG, SONAR_FRONT_ECHO, 0, 0, 0, false, -1, false,
-   {0, 0, 0}, 0, 0, -1, -1, -1, 0, false},
+   {0, 0, 0}, 0, 0, -1, -1, -1, 0, false, -1, 0},
   {SONAR_LEFT_TRIG,  SONAR_LEFT_ECHO,  0, 0, 0, false, -1, false,
-   {0, 0, 0}, 0, 0, -1, -1, -1, 0, false},
+   {0, 0, 0}, 0, 0, -1, -1, -1, 0, false, -1, 0},
   {SONAR_RIGHT_TRIG, SONAR_RIGHT_ECHO, 0, 0, 0, false, -1, false,
-   {0, 0, 0}, 0, 0, -1, -1, -1, 0, false}
+   {0, 0, 0}, 0, 0, -1, -1, -1, 0, false, -1, 0}
 };
 
 PulloverSide pulloverSide = PULL_NONE;
@@ -407,6 +409,8 @@ void sonarResetFilter(int idx) {
   s.filteredMinCm = -1;
   s.lastValidMs = 0;
   s.hasAccepted = false;
+  s.pendingSpikeCm = -1;
+  s.pendingSpikeN = 0;
   s.distanceCm = -1;
 }
 
@@ -447,8 +451,22 @@ int sonarMinHist(int idx) {
 void sonarAcceptSample(int idx, int rawCm, uint32_t nowMs) {
   SonarSensor &s = sonars[idx];
   if (s.hasAccepted && abs(rawCm - s.lastAcceptedCm) > sonarSpikeCm) {
-    return;
+    // A real approach can jump more than spike_cm (e.g. 130 -> 20).
+    // Keep rejecting isolated outliers, but accept a repeated new distance.
+    if (s.pendingSpikeN > 0 && abs(rawCm - s.pendingSpikeCm) <= sonarSpikeCm) {
+      s.pendingSpikeN++;
+      s.pendingSpikeCm = rawCm;
+      if (s.pendingSpikeN < 2) {
+        return;
+      }
+    } else {
+      s.pendingSpikeCm = rawCm;
+      s.pendingSpikeN = 1;
+      return;
+    }
   }
+  s.pendingSpikeCm = -1;
+  s.pendingSpikeN = 0;
   s.hist[s.histI] = rawCm;
   s.histI = (uint8_t)((s.histI + 1) % SONAR_FILTER_N);
   if (s.histN < SONAR_FILTER_N) {
@@ -461,12 +479,30 @@ void sonarAcceptSample(int idx, int rawCm, uint32_t nowMs) {
   s.filteredMinCm = sonarMinHist(idx);
 }
 
+uint32_t sonarEffectiveHoldMs() {
+  uint8_t enabledN = 0;
+  for (int i = 0; i < SONAR_COUNT; i++) {
+    if (sonars[i].enabled) {
+      enabledN++;
+    }
+  }
+  if (enabledN < 1) {
+    enabledN = 1;
+  }
+  // Same sensor is revisited after enabledN * ping gap. Hold must cover that.
+  uint32_t need = (uint32_t)enabledN * sonarPingGapMs + 40;
+  if ((uint32_t)sonarHoldMs > need) {
+    return (uint32_t)sonarHoldMs;
+  }
+  return need;
+}
+
 bool sonarChannelHeld(int idx, uint32_t nowMs) {
   SonarSensor &s = sonars[idx];
   if (!s.enabled || s.lastValidMs == 0) {
     return false;
   }
-  return (uint32_t)(nowMs - s.lastValidMs) <= (uint32_t)sonarHoldMs;
+  return (uint32_t)(nowMs - s.lastValidMs) <= sonarEffectiveHoldMs();
 }
 
 bool sonarChannelBlindTooLong(int idx, uint32_t nowMs, uint32_t startMs) {
@@ -2731,7 +2767,7 @@ void setup() {
   Serial.println("AUTO/OVERRIDE/PULLOVER heartbeat timeout: 250 ms");
   Serial.println("Override: F15% R10%, steer +/-50, max 1500ms");
   Serial.println("Pullover defaults: side 10cm band 2 front 40 creep 10");
-  Serial.println("Sonar safety: blind 200 hold 120 spike 40 slow 20/50 ping 60");
+  Serial.println("Sonar safety: blind 200 hold 250 spike 40 slow 20/50 ping 60");
   Serial.println("PULLOVER,CFG? | PULLOVER,SET,<KEY>,<val>");
   Serial.println("INDICATOR,LEFT|RIGHT|HAZARD|OFF | INDICATOR,CFG?");
   Serial.println("Waiting for receiver and neutral...");

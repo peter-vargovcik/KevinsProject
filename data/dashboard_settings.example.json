@@ -26,7 +26,7 @@
   },
   "sonar_safety": {
     "blind_ms": 200,
-    "hold_ms": 120,
+    "hold_ms": 250,
     "spike_cm": 40,
     "slow_cm": 20,
     "slow_pct": 50,

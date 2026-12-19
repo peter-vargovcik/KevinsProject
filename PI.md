@@ -97,7 +97,7 @@ Turn / hazard lamps: dashboard **Indicators** tab (`INDICATOR,…` UART). Detect
 
 Timed pull: Detection **Timed pull** / **Timed pull** tab — open-loop LEFT/RIGHT (`TIMEDPULL,…`). Optional sonar interrupt (default on). Settings persist in `data/dashboard_settings.json` with the rest of the dashboard.
 
-Sonar fail-closed: firmware filters HC-SR04 (median of 3, spike reject, hold last good). If front stays blind past `BLIND_MS` during pull-over, STOP with `ERR,PULLOVER,BLIND`. Timed pull with interrupt on uses the same filter; any blind sensor yields `ERR,TIMEDPULL,BLIND`. Default front stop is **40 cm**. Tune safety knobs on the Sonar / Pullover / Timed pull cards.
+Sonar fail-closed: firmware filters HC-SR04 (median of 3, spike reject, hold last good). Hold covers the round-robin ping cycle so a live sensor does not flicker to `-1`. Spike reject drops a single outlier; a repeated new distance is accepted, including a close approach. If front stays blind past `BLIND_MS` during pull-over, STOP with `ERR,PULLOVER,BLIND`. Timed pull with interrupt on uses the same filter; any blind sensor yields `ERR,TIMEDPULL,BLIND`. Default front stop is **40 cm**. Tune safety knobs on the Sonar / Pullover / Timed pull cards.
 
 Plots: dashboard **Plots** tab records existing live readings every 200 ms (about 5 minutes). Invalid sonar is a gap. Turn sonar ON from that tab to start distance traces. Smoke: `bash scripts/pi/smoke_plots.sh`.
 

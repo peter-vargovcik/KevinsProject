@@ -274,7 +274,7 @@ Browser: `http://kevin-car.local:8088/` (home fallback `http://192.168.1.152:808
 - **Plots** tab — live traces of sonar, drive, status, detection, and indicators. Presets: Monitoring / Debugging / Health check. Window 10 s–5 min, overlay or split, pause / clear / CSV. View settings persist in dashboard JSON (`/api/plots/history`, `/api/plots/cfg`).
 - Pull-over LEFT / RIGHT / ABORT
 - Pullover params (SIDE/BAND/FRONT/CREEP/STEER/STABLE/TIMEOUT) via `PULLOVER,SET` / `CFG?`
-- Sonar safety (shared): `BLIND_MS` 200, `HOLD_MS` 120, `SPIKE_CM` 40, `SLOW_CM` 20, `SLOW_PCT` 50, `PING_GAP_MS` 60. Front stop default **40 cm**. Missing echoes fail closed (`ERR,PULLOVER,BLIND` / `ERR,TIMEDPULL,BLIND`)
+- Sonar safety (shared): `BLIND_MS` 200, `HOLD_MS` 250, `SPIKE_CM` 40, `SLOW_CM` 20, `SLOW_PCT` 50, `PING_GAP_MS` 60. Front stop default **40 cm**. Missing echoes fail closed (`ERR,PULLOVER,BLIND` / `ERR,TIMEDPULL,BLIND`). A repeated new distance is accepted even if the jump is larger than `SPIKE_CM`.
 - Dashboard configurables are cards with a description, slider, and number box
 - **Detection arm** → CSI + quantized TFLite; consecutive `wrong` → **auto emergency** (default **GRADSTOP**; dashboard can select Pullover instead)
 - Armed-only MJPEG preview (`/api/detection/mjpeg`)
@@ -300,7 +300,7 @@ PULLOVER,CFG?
 PULLOVER,SET,SIDE,15
 PULLOVER,SET,FRONT,40
 PULLOVER,SET,BLIND_MS,200
-PULLOVER,SET,HOLD_MS,120
+PULLOVER,SET,HOLD_MS,250
 PULLOVER,SET,SPIKE_CM,40
 PULLOVER,SET,SLOW_CM,20
 PULLOVER,SET,SLOW_PCT,50

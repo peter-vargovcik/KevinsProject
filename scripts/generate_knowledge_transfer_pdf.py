@@ -34,7 +34,12 @@ from reportlab.platypus import (
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "docs" / "Knowledge_Transfer.pdf"
 SHOTS = ROOT / "docs" / "kt_screenshots"
+PHOTOS = ROOT / "docs"
 SLICE_DIR = ROOT / "temp" / "_kt_pdf_slices"
+BANNER = PHOTOS / "Wrong-Way Arrow RC Car Dashboard.png"
+TEAM_PHOTO = PHOTOS / "the team.jpeg"
+CAR_PHOTOS = [PHOTOS / "car01.jpg", PHOTOS / "car02.jpg"]
+TEAM_CROP = (0, 484, 738, 1116)  # drop phone screenshot chrome
 
 BG = colors.HexColor("#0c0f12")
 PANEL = colors.HexColor("#161b20")
@@ -538,6 +543,66 @@ def shot_block(filename: str, caption: str):
     return bits
 
 
+def _prepare_photo(path: Path, crop=None, max_px: int = 1600) -> Path:
+    SLICE_DIR.mkdir(parents=True, exist_ok=True)
+    im = PILImage.open(path).convert("RGB")
+    if crop:
+        im = im.crop(crop)
+    im.thumbnail((max_px, max_px), PILImage.Resampling.LANCZOS)
+    dest = SLICE_DIR / f"photo_{path.stem.replace(' ', '_')}.jpg"
+    quality = 90 if path.suffix.lower() == ".png" else 86
+    im.save(dest, quality=quality, optimize=True)
+    return dest
+
+
+def photo_block(path: Path, caption: str, max_h=11.5 * cm, crop=None):
+    if not path.exists():
+        return [callout(f"Photo missing: {path.name}", "warn"), P(caption, "caption")]
+    prepared = _prepare_photo(path, crop=crop)
+    im = PILImage.open(prepared)
+    w = CONTENT_W
+    h = w * im.height / im.width
+    if h > max_h:
+        h = max_h
+        w = h * im.width / im.height
+    img = Image(str(prepared), width=w, height=h)
+    img.hAlign = "CENTER"
+    return [KeepTogether([img, P(caption, "caption")])]
+
+
+def car_photo_row():
+    cells = []
+    captions = [
+        "Side three-quarter view: Pi, wiring, camera mast, power pack, and sonars.",
+        "Front three-quarter view: left, centre, and right HC-SR04 sensors.",
+    ]
+    col_w = (CONTENT_W - 8) / 2
+    for path, caption in zip(CAR_PHOTOS, captions):
+        if not path.exists():
+            cells.append(P(f"Photo missing: {path.name}", "caption"))
+            continue
+        prepared = _prepare_photo(path, max_px=1400)
+        im = PILImage.open(prepared)
+        w = col_w
+        h = w * im.height / im.width
+        cells.append([Image(str(prepared), width=w, height=h), P(caption, "caption")])
+    if len(cells) < 2:
+        return cells
+    table_photos = Table([cells], colWidths=[col_w + 4, col_w + 4], hAlign="CENTER")
+    table_photos.setStyle(
+        TableStyle(
+            [
+                ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                ("LEFTPADDING", (0, 0), (-1, -1), 2),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 2),
+                ("TOPPADDING", (0, 0), (-1, -1), 2),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 2),
+            ]
+        )
+    )
+    return [table_photos, Spacer(1, 6)]
+
+
 def tab_section(title, filename, what, why, how, configure, extra=None):
     story = [P(title, "h2")]
     story.extend(shot_block(filename, f"Live dashboard — {title}."))
@@ -588,15 +653,16 @@ def draw_cover(canvas, doc):
     ]:
         canvas.drawString(LEFT, y, line)
         y -= 16
-    shot = SHOTS / "header.png"
-    if shot.exists():
-        prepared = _prepare_shot(shot)
+    if BANNER.exists():
+        prepared = _prepare_photo(BANNER, max_px=2000)
+        banner_h = CONTENT_W * 724 / 2172
+        banner_bottom = max(2.5 * cm, y - 22 - banner_h)
         canvas.drawImage(
             str(prepared),
             LEFT,
-            2.4 * cm,
+            banner_bottom,
             width=CONTENT_W,
-            height=CONTENT_W * 760 / 1230,
+            height=banner_h,
             preserveAspectRatio=True,
             mask="auto",
         )
@@ -672,6 +738,14 @@ def build():
             "with the RC transmitter, or from the dashboard joystick after Pi control is on."
         )
     )
+    story.extend(
+        photo_block(
+            TEAM_PHOTO,
+            "The project team with the car and the arrow track used for detection tests.",
+            max_h=12.5 * cm,
+            crop=TEAM_CROP,
+        )
+    )
     story.append(KeepTogether([diagram_system(), P("Figure 1. System map. The Pi thinks and talks. The RP2040 moves the car.", "caption")]))
     story.append(
         bullets(
@@ -688,6 +762,7 @@ def build():
     story.append(P("2. Parts", "h1"))
     story.append(diagram_car())
     story.append(P("Figure 2. Top view of sensors and turn lamps.", "caption"))
+    story.extend(car_photo_row())
     story.append(P("2.1 Hardware", "h2"))
     story.append(
         table(

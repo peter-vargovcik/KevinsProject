@@ -273,6 +273,8 @@ Browser: `http://kevin-car.local:8088/` (home fallback `http://192.168.1.152:808
 - Live STATUS + sonar gauges (`SONAR,ON` / `OFF`)
 - Pull-over LEFT / RIGHT / ABORT
 - Pullover params (SIDE/BAND/FRONT/CREEP/STEER/STABLE/TIMEOUT) via `PULLOVER,SET` / `CFG?`
+- Sonar safety (shared): `BLIND_MS` 200, `HOLD_MS` 120, `SPIKE_CM` 40, `SLOW_CM` 20, `SLOW_PCT` 50, `PING_GAP_MS` 60. Front stop default **40 cm**. Missing echoes fail closed (`ERR,PULLOVER,BLIND` / `ERR,TIMEDPULL,BLIND`)
+- Dashboard configurables are cards with a description, slider, and number box
 - **Detection arm** → CSI + quantized TFLite; consecutive `wrong` → **auto emergency** (default **GRADSTOP**; dashboard can select Pullover instead)
 - Armed-only MJPEG preview (`/api/detection/mjpeg`)
 - **GRADSTOP** — RP2040 ramps throttle to neutral then latches STOP (`RESET` to clear). UART: `GRADSTOP` / `GRADSTOP,ABORT` / `GRADSTOP,CFG?` / `GRADSTOP,SET,DURATION,2500`
@@ -295,6 +297,13 @@ UART (examples):
 ```
 PULLOVER,CFG?
 PULLOVER,SET,SIDE,15
+PULLOVER,SET,FRONT,40
+PULLOVER,SET,BLIND_MS,200
+PULLOVER,SET,HOLD_MS,120
+PULLOVER,SET,SPIKE_CM,40
+PULLOVER,SET,SLOW_CM,20
+PULLOVER,SET,SLOW_PCT,50
+PULLOVER,SET,PING_GAP_MS,60
 PULLOVER,SET,STABLE,800
 GRADSTOP,CFG?
 GRADSTOP,SET,DURATION,2500

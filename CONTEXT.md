@@ -45,12 +45,17 @@ Docs: [docs/Indicators_Wiring.md](docs/Indicators_Wiring.md).
 | Mode | Behaviour |
 |------|-----------|
 | **GRADSTOP** | Linear throttle ramp → neutral over `duration_ms` (default 2500), then latched STOP. Dashboard **Grad stop** tab. At 0.374 m/s over 2.5 s → ~0.15 m/s² mean decel, ~0.47 m ideal stop distance. |
-| **PULLOVER** | Closed-loop sonar LEFT/RIGHT (existing). |
-| **TIMEDPULL** | Open-loop creep → turn → straighten → latched STOP; optional sonar interrupt (any F/L/R under `interrupt_cm`, default 10 cm, toggleable). Dashboard **Timed pull** tab. |
+| **PULLOVER** | Closed-loop sonar LEFT/RIGHT. Front stop default 40 cm. Missing front echo fail-closed (`BLIND`). |
+| **TIMEDPULL** | Open-loop creep → turn → straighten → latched STOP; optional sonar interrupt (any F/L/R under `interrupt_cm`, default 10 cm, toggleable). Blind sensors abort with `ERR,TIMEDPULL,BLIND`. Dashboard **Timed pull** tab. |
 
 Indicators policy on emergency: `HAZARD` (default) / `SIDE` / `OFF` / `KEEP`.
 
-Settings: `data/dashboard_settings.json` on Pi (example in repo); load at `sonar-debug` boot; save on Apply.
+Settings: `data/dashboard_settings.json` on Pi (example in repo); load at `sonar-debug` boot; save on Apply. Includes `sonar_safety` (`blind_ms`, `hold_ms`, `spike_cm`, `slow_cm`, `slow_pct`, `ping_gap_ms`).
+
+## Status 2026-12-19
+
+- [x] HC-SR04 fail-closed filter + blind watchdog; default front stop 40 cm
+- [x] Dashboard cards: description, slider, number box; sonar-safety knobs on Sonar / Pullover / Timed pull
 
 ## Status 2026-12-18
 

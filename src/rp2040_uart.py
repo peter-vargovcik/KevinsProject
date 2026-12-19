@@ -379,9 +379,10 @@ class Rp2040Client:
             raise RuntimeError(line)
         parts = line.split(",")
         # OK,PULLOVER,CFG,side,band,front,creep,steer,stable,timeout
+        # optional: blind_ms,hold_ms,spike_cm,slow_cm,slow_pct,ping_gap_ms
         if len(parts) < 10:
             raise RuntimeError(f"Bad pullover CFG: {line!r}")
-        return {
+        cfg = {
             "side": int(parts[3]),
             "band": int(parts[4]),
             "front": int(parts[5]),
@@ -390,11 +391,23 @@ class Rp2040Client:
             "stable": int(parts[8]),
             "timeout": int(parts[9]),
         }
+        if len(parts) >= 16:
+            cfg.update(
+                {
+                    "blind_ms": int(parts[10]),
+                    "hold_ms": int(parts[11]),
+                    "spike_cm": int(parts[12]),
+                    "slow_cm": int(parts[13]),
+                    "slow_pct": int(parts[14]),
+                    "ping_gap_ms": int(parts[15]),
+                }
+            )
+        return cfg
 
     def pullover_set(
         self, key: str, value: int, timeout_s: Optional[float] = None
     ) -> str:
-        """Set one pullover tunable: SIDE|BAND|FRONT|CREEP|STEER|STABLE|TIMEOUT."""
+        """Set one pullover tunable: SIDE|BAND|FRONT|CREEP|STEER|STABLE|TIMEOUT|BLIND_MS|HOLD_MS|SPIKE_CM|SLOW_CM|SLOW_PCT|PING_GAP_MS."""
         key_u = key.strip().upper()
         self.send_raw(f"PULLOVER,SET,{key_u},{int(value)}")
         line = self.wait_line(

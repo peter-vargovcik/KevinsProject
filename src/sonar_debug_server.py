@@ -51,7 +51,7 @@ LOG_MAX = 80
 PULLOVER_DEFAULTS = {
     "side": 10,
     "band": 2,
-    "front": 25,
+    "front": 40,
     "creep": 10,
     "steer": 28,
     "stable": 400,
@@ -147,6 +147,42 @@ GRADUAL_STOP_DEFAULTS: dict[str, Any] = dict(
 )
 GRADUAL_STOP_CLAMP = {"duration_ms": (500, 10000)}
 
+SONAR_SAFETY_DEFAULTS: dict[str, Any] = dict(
+    DASHBOARD_DEFAULTS.get("sonar_safety")
+    or {
+        "blind_ms": 200,
+        "hold_ms": 120,
+        "spike_cm": 40,
+        "slow_cm": 20,
+        "slow_pct": 50,
+        "ping_gap_ms": 60,
+    }
+)
+SONAR_SAFETY_KEYS = (
+    "blind_ms",
+    "hold_ms",
+    "spike_cm",
+    "slow_cm",
+    "slow_pct",
+    "ping_gap_ms",
+)
+SONAR_SAFETY_SET_KEY = {
+    "blind_ms": "BLIND_MS",
+    "hold_ms": "HOLD_MS",
+    "spike_cm": "SPIKE_CM",
+    "slow_cm": "SLOW_CM",
+    "slow_pct": "SLOW_PCT",
+    "ping_gap_ms": "PING_GAP_MS",
+}
+SONAR_SAFETY_CLAMP = {
+    "blind_ms": (50, 1000),
+    "hold_ms": (0, 400),
+    "spike_cm": (10, 100),
+    "slow_cm": (0, 50),
+    "slow_pct": (10, 100),
+    "ping_gap_ms": (40, 120),
+}
+
 _lock = threading.Lock()
 _state: dict[str, Any] = {
     "front": -1,
@@ -170,6 +206,7 @@ _state: dict[str, Any] = {
     "pi_control": False,
     "joystick_ms": DEFAULT_JOYSTICK_MS,
     "pullover": dict(PULLOVER_DEFAULTS),
+    "sonar_safety": dict(SONAR_SAFETY_DEFAULTS),
     "timed_pull": dict(TIMED_PULL_DEFAULTS),
     "gradual_stop": dict(GRADUAL_STOP_DEFAULTS),
     "indicator": dict(INDICATOR_DEFAULTS),
@@ -486,6 +523,8 @@ def _on_line(line: str) -> None:
         )
     ):
         _push_log(line)
+        if line.startswith("ERR,PULLOVER,BLIND") or line.startswith("ERR,TIMEDPULL,BLIND"):
+            print(line, flush=True)
         if (
             line.startswith("DONE,PULLOVER")
             or line.startswith("ERR,PULLOVER")
@@ -523,6 +562,7 @@ def _snapshot() -> dict[str, Any]:
         snap["pi_control"] = _pi_control
         snap["joystick_ms"] = _joystick_ms
         snap["pullover"] = dict(_state.get("pullover") or PULLOVER_DEFAULTS)
+        snap["sonar_safety"] = dict(_state.get("sonar_safety") or SONAR_SAFETY_DEFAULTS)
         snap["timed_pull"] = dict(_state.get("timed_pull") or TIMED_PULL_DEFAULTS)
         snap["gradual_stop"] = dict(_state.get("gradual_stop") or GRADUAL_STOP_DEFAULTS)
         snap["indicator"] = dict(_state.get("indicator") or INDICATOR_DEFAULTS)
@@ -557,6 +597,7 @@ def _persist_dashboard_settings() -> None:
                 )
             },
             "pullover": dict(_state.get("pullover") or PULLOVER_DEFAULTS),
+            "sonar_safety": dict(_state.get("sonar_safety") or SONAR_SAFETY_DEFAULTS),
             "timed_pull": dict(_state.get("timed_pull") or TIMED_PULL_DEFAULTS),
             "gradual_stop": dict(_state.get("gradual_stop") or GRADUAL_STOP_DEFAULTS),
             "indicator": {
@@ -592,6 +633,9 @@ def _apply_saved_settings_to_memory(cfg: dict[str, Any]) -> None:
         if cfg.get("pullover"):
             _state["pullover"] = dict(PULLOVER_DEFAULTS)
             _state["pullover"].update(cfg["pullover"])
+        if cfg.get("sonar_safety"):
+            _state["sonar_safety"] = dict(SONAR_SAFETY_DEFAULTS)
+            _state["sonar_safety"].update(cfg["sonar_safety"])
         if cfg.get("timed_pull"):
             _state["timed_pull"] = dict(TIMED_PULL_DEFAULTS)
             _state["timed_pull"].update(cfg["timed_pull"])
@@ -625,6 +669,7 @@ def _push_settings_to_board(c: Rp2040Client) -> None:
     """Best-effort push saved CFG to RP2040."""
     with _lock:
         pull = dict(_state.get("pullover") or PULLOVER_DEFAULTS)
+        safety = dict(_state.get("sonar_safety") or SONAR_SAFETY_DEFAULTS)
         tp = dict(_state.get("timed_pull") or TIMED_PULL_DEFAULTS)
         ind = dict(_state.get("indicator") or INDICATOR_DEFAULTS)
         fwd = int(_state.get("forward_cap", DEFAULT_CAP))
@@ -651,6 +696,12 @@ def _push_settings_to_board(c: Rp2040Client) -> None:
                 c.pullover_set(uart_key, int(pull[key]))
             except Exception as exc:
                 _push_log(f"WARN,PULLOVER,PUSH,{key},{exc}")
+    for key, uart_key in SONAR_SAFETY_SET_KEY.items():
+        if key in safety:
+            try:
+                c.pullover_set(uart_key, int(safety[key]))
+            except Exception as exc:
+                _push_log(f"WARN,SONAR,PUSH,{key},{exc}")
     for key, uart_key in TIMED_PULL_SET_KEY.items():
         if key not in tp:
             continue
@@ -744,10 +795,12 @@ PAGE = r"""<!DOCTYPE html>
     color: var(--ink);
   }
   header {
+    position: sticky; top: 0; z-index: 20;
     padding: 1rem 1.25rem;
     display: flex; flex-wrap: wrap; gap: .75rem 1.25rem;
     align-items: baseline; justify-content: space-between;
     border-bottom: 1px solid var(--line);
+    background: rgba(12, 15, 18, 0.94);
   }
   h1 { margin: 0; font-size: 1.45rem; font-weight: 600; letter-spacing: .02em; }
   .sub { color: var(--muted); font-size: .9rem; }
@@ -1008,6 +1061,43 @@ PAGE = r"""<!DOCTYPE html>
     background: #0a0e12; border: 1px solid var(--line); display: block; margin-top: .6rem;
   }
   .chk { display: flex; align-items: center; gap: .4rem; font-size: .85rem; color: var(--muted); }
+  .tab-sub { color: var(--muted); font-size: .82rem; margin: 0 0 .75rem; }
+  .cfg-grid {
+    display: grid; gap: .75rem;
+    grid-template-columns: 1fr;
+    margin: .75rem 0;
+  }
+  @media (min-width: 720px) {
+    .cfg-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+  @media (min-width: 1100px) {
+    .cfg-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  }
+  .cfg-card {
+    background: var(--panel);
+    border: 1px solid var(--line);
+    padding: .7rem .8rem .75rem;
+  }
+  .cfg-card.dirty { border-color: var(--accent); }
+  .cfg-name { font-weight: 650; font-size: .92rem; }
+  .cfg-desc { color: var(--muted); font-size: .78rem; line-height: 1.35; margin: .28rem 0 .5rem; }
+  .cfg-row { display: flex; gap: .55rem; align-items: center; }
+  .cfg-row input[type=range] { flex: 1; }
+  .cfg-num {
+    width: 5.4rem; background: #0e1318; color: var(--ink);
+    border: 1px solid var(--line); padding: .3rem .4rem;
+    font-family: "IBM Plex Mono", ui-monospace, monospace;
+  }
+  .cfg-live {
+    margin-top: .35rem; color: var(--accent);
+    font-family: "IBM Plex Mono", ui-monospace, monospace; font-size: .8rem;
+  }
+  .save-line { color: var(--muted); font-size: .8rem; margin-left: .4rem; }
+  .log-tools { display: flex; flex-wrap: wrap; gap: .4rem; margin-bottom: .55rem; }
+  .log-tools button.active { border-color: var(--accent); color: var(--accent); }
+  #log { height: min(70vh, 32rem); }
+  #log .errline { color: #f0a39c; }
+  .uart-pill { font-family: "IBM Plex Mono", ui-monospace, monospace; font-size: .8rem; color: var(--muted); }
 </style>
 </head>
 <body>
@@ -1015,6 +1105,7 @@ PAGE = r"""<!DOCTYPE html>
   <div>
     <h1>RC test console</h1>
     <div class="sub">Pi ↔ RP2040 · Wi‑Fi bench · default throttle cap 25%</div>
+    <div class="uart-pill" id="uartReady">UART …</div>
   </div>
   <div class="row">
     <button type="button" id="btnRefresh" class="accent">Refresh STATUS</button>
@@ -1035,6 +1126,9 @@ PAGE = r"""<!DOCTYPE html>
       <h2>Quick actions</h2>
       <button type="button" id="btnPullL" class="accent">PULLOVER LEFT</button>
       <button type="button" id="btnPullR" class="accent">PULLOVER RIGHT</button>
+      <button type="button" id="btnTimedLq" class="accent">TIMED LEFT</button>
+      <button type="button" id="btnTimedRq" class="accent">TIMED RIGHT</button>
+      <button type="button" id="btnGradRunQ" class="accent">GRAD STOP</button>
       <button type="button" id="btnPullAbort" class="bad">ABORT</button>
       <button type="button" id="btnDetArm" class="ok">Arm detection</button>
       <button type="button" id="btnDetDisarm" class="bad">Disarm</button>
@@ -1057,6 +1151,7 @@ PAGE = r"""<!DOCTYPE html>
     <div class="grid">
       <section class="panel full">
         <h2>Sonar</h2>
+        <p class="tab-sub">Live filtered ranges and shared safety knobs used by pull-over and timed pull.</p>
         <div class="row">
           <button type="button" id="btnSonarOn" class="ok">Sonar ON</button>
           <button type="button" id="btnSonarOff" class="bad">Sonar OFF</button>
@@ -1066,6 +1161,49 @@ PAGE = r"""<!DOCTYPE html>
           <div class="meter"><div class="lab">Left GP8/9</div><div class="val dead" id="v-left">—</div></div>
           <div class="meter"><div class="lab">Right GP16/17</div><div class="val dead" id="v-right">—</div></div>
         </div>
+        <div class="cfg-grid" id="sonarSafetyCards">
+          <div class="cfg-card" data-key="ssBlind">
+            <div class="cfg-name">Blind time</div>
+            <p class="cfg-desc">If a required sensor stays without a valid reading this long while moving, STOP (BLIND). Shorter is safer; too short stops on one bad ping. Range 50–1000 ms.</p>
+            <div class="cfg-row"><input type="range" id="ssBlind" min="50" max="1000" step="10" value="200"/><input class="cfg-num" type="number" id="ssBlindBox" min="50" max="1000" value="200"/></div>
+            <div class="cfg-live"><span id="ssBlindN">200</span> ms</div>
+          </div>
+          <div class="cfg-card" data-key="ssHold">
+            <div class="cfg-name">Hold time</div>
+            <p class="cfg-desc">After one missed ping, keep the last good distance this long before treating the sensor as blind. Range 0–400 ms.</p>
+            <div class="cfg-row"><input type="range" id="ssHold" min="0" max="400" step="10" value="120"/><input class="cfg-num" type="number" id="ssHoldBox" min="0" max="400" value="120"/></div>
+            <div class="cfg-live"><span id="ssHoldN">120</span> ms</div>
+          </div>
+          <div class="cfg-card" data-key="ssSpike">
+            <div class="cfg-name">Spike reject</div>
+            <p class="cfg-desc">Ignore a single reading that jumps more than this from the last accepted value. Range 10–100 cm.</p>
+            <div class="cfg-row"><input type="range" id="ssSpike" min="10" max="100" value="40"/><input class="cfg-num" type="number" id="ssSpikeBox" min="10" max="100" value="40"/></div>
+            <div class="cfg-live"><span id="ssSpikeN">40</span> cm</div>
+          </div>
+          <div class="cfg-card" data-key="ssSlowCm">
+            <div class="cfg-name">Slow zone</div>
+            <p class="cfg-desc">Start slowing when front is closer than front-stop plus this margin. Range 0–50 cm.</p>
+            <div class="cfg-row"><input type="range" id="ssSlowCm" min="0" max="50" value="20"/><input class="cfg-num" type="number" id="ssSlowCmBox" min="0" max="50" value="20"/></div>
+            <div class="cfg-live"><span id="ssSlowCmN">20</span> cm</div>
+          </div>
+          <div class="cfg-card" data-key="ssSlowPct">
+            <div class="cfg-name">Slow creep</div>
+            <p class="cfg-desc">Creep throttle inside the slow zone, as a percent of normal creep. Range 10–100%.</p>
+            <div class="cfg-row"><input type="range" id="ssSlowPct" min="10" max="100" value="50"/><input class="cfg-num" type="number" id="ssSlowPctBox" min="10" max="100" value="50"/></div>
+            <div class="cfg-live"><span id="ssSlowPctN">50</span> %</div>
+          </div>
+          <div class="cfg-card" data-key="ssPing">
+            <div class="cfg-name">Ping gap</div>
+            <p class="cfg-desc">Time between sonar pings. Lower updates faster; too low raises crosstalk. Range 40–120 ms.</p>
+            <div class="cfg-row"><input type="range" id="ssPing" min="40" max="120" value="60"/><input class="cfg-num" type="number" id="ssPingBox" min="40" max="120" value="60"/></div>
+            <div class="cfg-live"><span id="ssPingN">60</span> ms</div>
+          </div>
+        </div>
+        <div class="row">
+          <button type="button" id="btnApplySonarSafety" class="accent">Apply</button>
+          <button type="button" id="btnReloadSonarSafety">Reload from board</button>
+          <span class="save-line" id="sonarSaveLine"></span>
+        </div>
       </section>
     </div>
   </div>
@@ -1074,47 +1212,32 @@ PAGE = r"""<!DOCTYPE html>
     <div class="grid">
       <section class="panel full">
         <h2>Pull-over</h2>
+        <p class="tab-sub">Closed-loop sonar pull-over. Front stop and safety cards decide when to halt.</p>
         <div class="row">
           <button type="button" id="btnPullL2" class="accent">PULLOVER LEFT</button>
           <button type="button" id="btnPullR2" class="accent">PULLOVER RIGHT</button>
           <button type="button" id="btnPullAbort2" class="bad">ABORT</button>
         </div>
         <p class="hint">Takes over even if TX sticks are not centered. Uses front + side sonar. Keep clear / wheels lifted for first runs.</p>
-        <div class="row">
-          <label class="cap">Side target
-            <input type="range" id="poSide" min="5" max="80" value="10"/>
-            <span class="capnum"><span id="poSideN">10</span> cm</span>
-          </label>
-          <label class="cap">Side band ±
-            <input type="range" id="poBand" min="1" max="20" value="2"/>
-            <span class="capnum"><span id="poBandN">2</span> cm</span>
-          </label>
-          <label class="cap">Front stop
-            <input type="range" id="poFront" min="10" max="100" value="25"/>
-            <span class="capnum"><span id="poFrontN">25</span> cm</span>
-          </label>
+        <div class="cfg-grid">
+          <div class="cfg-card"><div class="cfg-name">Side target</div><p class="cfg-desc">Desired gap from the side sonar to the wall. Range 5–80 cm.</p><div class="cfg-row"><input type="range" id="poSide" min="5" max="80" value="10"/><input class="cfg-num" type="number" id="poSideBox" min="5" max="80" value="10"/></div><div class="cfg-live"><span id="poSideN">10</span> cm</div></div>
+          <div class="cfg-card"><div class="cfg-name">Side band</div><p class="cfg-desc">Accept the side target within plus or minus this band. Range 1–20 cm.</p><div class="cfg-row"><input type="range" id="poBand" min="1" max="20" value="2"/><input class="cfg-num" type="number" id="poBandBox" min="1" max="20" value="2"/></div><div class="cfg-live"><span id="poBandN">2</span> cm</div></div>
+          <div class="cfg-card"><div class="cfg-name">Front stop</div><p class="cfg-desc">Pull-over latches STOP when the filtered front reading is closer than this. Default 40 cm (~1 s at 0.374 m/s). Range 10–100 cm.</p><div class="cfg-row"><input type="range" id="poFront" min="10" max="100" value="40"/><input class="cfg-num" type="number" id="poFrontBox" min="10" max="100" value="40"/></div><div class="cfg-live"><span id="poFrontN">40</span> cm</div></div>
+          <div class="cfg-card"><div class="cfg-name">Creep</div><p class="cfg-desc">Forward throttle while seeking the side target. Range 5–40%.</p><div class="cfg-row"><input type="range" id="poCreep" min="5" max="40" value="10"/><input class="cfg-num" type="number" id="poCreepBox" min="5" max="40" value="10"/></div><div class="cfg-live"><span id="poCreepN">10</span> %</div></div>
+          <div class="cfg-card"><div class="cfg-name">Steer max</div><p class="cfg-desc">Maximum steer toward the wall while closing the side gap. Range 5–50%.</p><div class="cfg-row"><input type="range" id="poSteer" min="5" max="50" value="28"/><input class="cfg-num" type="number" id="poSteerBox" min="5" max="50" value="28"/></div><div class="cfg-live"><span id="poSteerN">28</span> %</div></div>
+          <div class="cfg-card"><div class="cfg-name">Stable hold</div><p class="cfg-desc">How long the side reading must stay in band before the manoeuvre finishes. Range 100–3000 ms.</p><div class="cfg-row"><input type="range" id="poStable" min="100" max="3000" step="50" value="400"/><input class="cfg-num" type="number" id="poStableBox" min="100" max="3000" value="400"/></div><div class="cfg-live"><span id="poStableN">400</span> ms</div></div>
+          <div class="cfg-card"><div class="cfg-name">Timeout</div><p class="cfg-desc">Abort pull-over if it has not finished in this time. Range 3000–60000 ms.</p><div class="cfg-row"><input type="range" id="poTimeout" min="3000" max="60000" step="1000" value="15000"/><input class="cfg-num" type="number" id="poTimeoutBox" min="3000" max="60000" value="15000"/></div><div class="cfg-live"><span id="poTimeoutN">15000</span> ms</div></div>
+          <div class="cfg-card"><div class="cfg-name">Blind time</div><p class="cfg-desc">Shared safety: STOP if front stays without a valid reading this long. Range 50–1000 ms.</p><div class="cfg-row"><input type="range" id="poBlind" min="50" max="1000" step="10" value="200"/><input class="cfg-num" type="number" id="poBlindBox" min="50" max="1000" value="200"/></div><div class="cfg-live"><span id="poBlindN">200</span> ms</div></div>
+          <div class="cfg-card"><div class="cfg-name">Hold time</div><p class="cfg-desc">Shared safety: keep last good distance after a miss. Range 0–400 ms.</p><div class="cfg-row"><input type="range" id="poHold" min="0" max="400" step="10" value="120"/><input class="cfg-num" type="number" id="poHoldBox" min="0" max="400" value="120"/></div><div class="cfg-live"><span id="poHoldN">120</span> ms</div></div>
+          <div class="cfg-card"><div class="cfg-name">Spike reject</div><p class="cfg-desc">Shared safety: ignore a jump larger than this. Range 10–100 cm.</p><div class="cfg-row"><input type="range" id="poSpike" min="10" max="100" value="40"/><input class="cfg-num" type="number" id="poSpikeBox" min="10" max="100" value="40"/></div><div class="cfg-live"><span id="poSpikeN">40</span> cm</div></div>
+          <div class="cfg-card"><div class="cfg-name">Slow zone</div><p class="cfg-desc">Shared safety: start slowing this far before front stop. Range 0–50 cm.</p><div class="cfg-row"><input type="range" id="poSlowCm" min="0" max="50" value="20"/><input class="cfg-num" type="number" id="poSlowCmBox" min="0" max="50" value="20"/></div><div class="cfg-live"><span id="poSlowCmN">20</span> cm</div></div>
+          <div class="cfg-card"><div class="cfg-name">Slow creep</div><p class="cfg-desc">Shared safety: creep percent inside the slow zone. Range 10–100%.</p><div class="cfg-row"><input type="range" id="poSlowPct" min="10" max="100" value="50"/><input class="cfg-num" type="number" id="poSlowPctBox" min="10" max="100" value="50"/></div><div class="cfg-live"><span id="poSlowPctN">50</span> %</div></div>
+          <div class="cfg-card"><div class="cfg-name">Ping gap</div><p class="cfg-desc">Shared safety: time between pings. Range 40–120 ms.</p><div class="cfg-row"><input type="range" id="poPing" min="40" max="120" value="60"/><input class="cfg-num" type="number" id="poPingBox" min="40" max="120" value="60"/></div><div class="cfg-live"><span id="poPingN">60</span> ms</div></div>
         </div>
         <div class="row">
-          <label class="cap">Creep
-            <input type="range" id="poCreep" min="5" max="40" value="10"/>
-            <span class="capnum"><span id="poCreepN">10</span>%</span>
-          </label>
-          <label class="cap">Steer max
-            <input type="range" id="poSteer" min="5" max="50" value="28"/>
-            <span class="capnum"><span id="poSteerN">28</span>%</span>
-          </label>
-          <label class="cap">Stable hold
-            <input type="range" id="poStable" min="100" max="3000" step="50" value="400"/>
-            <span class="capnum"><span id="poStableN">400</span> ms</span>
-          </label>
-          <label class="cap">Timeout
-            <input type="range" id="poTimeout" min="3000" max="60000" step="1000" value="15000"/>
-            <span class="capnum"><span id="poTimeoutN">15000</span> ms</span>
-          </label>
-        </div>
-        <div class="row">
-          <button type="button" id="btnApplyPullCfg" class="accent">Apply pullover params</button>
+          <button type="button" id="btnApplyPullCfg" class="accent">Apply</button>
           <button type="button" id="btnReloadPullCfg">Reload from board</button>
+          <span class="save-line" id="pullSaveLine"></span>
         </div>
       </section>
     </div>
@@ -1124,20 +1247,19 @@ PAGE = r"""<!DOCTYPE html>
     <div class="grid">
       <section class="panel full">
         <h2>Gradual stop</h2>
-        <p class="hint">Ramp throttle to neutral over the duration, then latched STOP (use RESET to clear). Same manoeuvre as Detection emergency “Gradual stop”.</p>
+        <p class="tab-sub">Ramp throttle to neutral, then latched STOP. Same manoeuvre as Detection gradual stop.</p>
+        <p class="hint">Use RESET to clear the latched STOP after the ramp finishes.</p>
         <div class="row">
           <button type="button" id="btnGradRun" class="accent">GRADUAL STOP</button>
           <button type="button" id="btnGradAbort" class="bad">ABORT</button>
         </div>
-        <div class="row">
-          <label class="cap">Ramp duration
-            <input type="range" id="gsDur" min="500" max="10000" step="100" value="2500"/>
-            <span class="capnum"><span id="gsDurN">2500</span> ms</span>
-          </label>
+        <div class="cfg-grid">
+          <div class="cfg-card"><div class="cfg-name">Ramp duration</div><p class="cfg-desc">Time to ramp throttle from the current output to neutral. Default 2500 ms. Range 500–10000 ms.</p><div class="cfg-row"><input type="range" id="gsDur" min="500" max="10000" step="100" value="2500"/><input class="cfg-num" type="number" id="gsDurBox" min="500" max="10000" value="2500"/></div><div class="cfg-live"><span id="gsDurN">2500</span> ms</div></div>
         </div>
         <div class="row">
-          <button type="button" id="btnApplyGradCfg" class="accent">Apply gradual-stop params</button>
+          <button type="button" id="btnApplyGradCfg" class="accent">Apply</button>
           <button type="button" id="btnReloadGradCfg">Reload from board</button>
+          <span class="save-line" id="gradSaveLine"></span>
         </div>
       </section>
     </div>
@@ -1147,54 +1269,33 @@ PAGE = r"""<!DOCTYPE html>
     <div class="grid">
       <section class="panel full">
         <h2>Timed pull (open-loop)</h2>
-        <p class="hint">Creep → turn → straighten → latched STOP. Optional sonar interrupt if any sensor under threshold (default on).</p>
+        <p class="tab-sub">Creep, then turn, then straighten, then latched STOP. Shorten a phase if the car still reaches the wall.</p>
         <div class="row">
           <button type="button" id="btnTimedL" class="accent">TIMED LEFT</button>
           <button type="button" id="btnTimedR" class="accent">TIMED RIGHT</button>
           <button type="button" id="btnTimedAbort" class="bad">ABORT</button>
         </div>
-        <div class="row">
-          <label class="chk"><input type="checkbox" id="tpSonar" checked/> Use sonar interrupt</label>
-          <label class="cap">Interrupt distance
-            <input type="range" id="tpInterrupt" min="3" max="80" value="10"/>
-            <span class="capnum"><span id="tpInterruptN">10</span> cm</span>
-          </label>
+        <div class="cfg-grid">
+          <div class="cfg-card"><div class="cfg-name">Use sonar interrupt</div><p class="cfg-desc">When on, any sensor closer than the interrupt distance, or blind past the blind time, aborts the phase. Default on.</p><label class="chk"><input type="checkbox" id="tpSonar" checked/> Enabled</label></div>
+          <div class="cfg-card"><div class="cfg-name">Interrupt distance</div><p class="cfg-desc">Close-range abort for timed pull. Separate from pull-over front stop. Range 3–80 cm.</p><div class="cfg-row"><input type="range" id="tpInterrupt" min="3" max="80" value="10"/><input class="cfg-num" type="number" id="tpInterruptBox" min="3" max="80" value="10"/></div><div class="cfg-live"><span id="tpInterruptN">10</span> cm</div></div>
+          <div class="cfg-card"><div class="cfg-name">Creep throttle</div><p class="cfg-desc">Forward power during the first straight creep, wheels centred. Range 0–40%.</p><div class="cfg-row"><input type="range" id="tpCreepPct" min="0" max="40" value="12"/><input class="cfg-num" type="number" id="tpCreepPctBox" min="0" max="40" value="12"/></div><div class="cfg-live"><span id="tpCreepPctN">12</span> %</div></div>
+          <div class="cfg-card"><div class="cfg-name">Creep time</div><p class="cfg-desc">How long that first creep lasts. Range 0–10000 ms.</p><div class="cfg-row"><input type="range" id="tpCreepMs" min="0" max="10000" step="50" value="800"/><input class="cfg-num" type="number" id="tpCreepMsBox" min="0" max="10000" value="800"/></div><div class="cfg-live"><span id="tpCreepMsN">800</span> ms</div></div>
+          <div class="cfg-card"><div class="cfg-name">Steer</div><p class="cfg-desc">How far the wheels turn toward the pull side. Range 5–80%.</p><div class="cfg-row"><input type="range" id="tpSteer" min="5" max="80" value="35"/><input class="cfg-num" type="number" id="tpSteerBox" min="5" max="80" value="35"/></div><div class="cfg-live"><span id="tpSteerN">35</span> %</div></div>
+          <div class="cfg-card"><div class="cfg-name">Turn throttle</div><p class="cfg-desc">Forward power while steering. Range 0–40%.</p><div class="cfg-row"><input type="range" id="tpTurnThr" min="0" max="40" value="10"/><input class="cfg-num" type="number" id="tpTurnThrBox" min="0" max="40" value="10"/></div><div class="cfg-live"><span id="tpTurnThrN">10</span> %</div></div>
+          <div class="cfg-card"><div class="cfg-name">Turn time</div><p class="cfg-desc">How long the car stays turned. Too long is a common way to reach a wall. Range 100–15000 ms.</p><div class="cfg-row"><input type="range" id="tpTurnMs" min="100" max="15000" step="50" value="1500"/><input class="cfg-num" type="number" id="tpTurnMsBox" min="100" max="15000" value="1500"/></div><div class="cfg-live"><span id="tpTurnMsN">1500</span> ms</div></div>
+          <div class="cfg-card"><div class="cfg-name">Straight throttle</div><p class="cfg-desc">Power after the wheels straighten. 0 means coast/stop rolling before the final latch. Range 0–40%.</p><div class="cfg-row"><input type="range" id="tpStraightThr" min="0" max="40" value="0"/><input class="cfg-num" type="number" id="tpStraightThrBox" min="0" max="40" value="0"/></div><div class="cfg-live"><span id="tpStraightThrN">0</span> %</div></div>
+          <div class="cfg-card"><div class="cfg-name">Straight time</div><p class="cfg-desc">How long to hold straight before latched STOP. Range 0–10000 ms.</p><div class="cfg-row"><input type="range" id="tpStraightMs" min="0" max="10000" step="50" value="400"/><input class="cfg-num" type="number" id="tpStraightMsBox" min="0" max="10000" value="400"/></div><div class="cfg-live"><span id="tpStraightMsN">400</span> ms</div></div>
+          <div class="cfg-card"><div class="cfg-name">Blind time</div><p class="cfg-desc">Shared safety: abort if a sensor stays without a valid reading this long. Range 50–1000 ms.</p><div class="cfg-row"><input type="range" id="tpBlind" min="50" max="1000" step="10" value="200"/><input class="cfg-num" type="number" id="tpBlindBox" min="50" max="1000" value="200"/></div><div class="cfg-live"><span id="tpBlindN">200</span> ms</div></div>
+          <div class="cfg-card"><div class="cfg-name">Hold time</div><p class="cfg-desc">Shared safety: keep last good distance after a miss. Range 0–400 ms.</p><div class="cfg-row"><input type="range" id="tpHold" min="0" max="400" step="10" value="120"/><input class="cfg-num" type="number" id="tpHoldBox" min="0" max="400" value="120"/></div><div class="cfg-live"><span id="tpHoldN">120</span> ms</div></div>
+          <div class="cfg-card"><div class="cfg-name">Spike reject</div><p class="cfg-desc">Shared safety: ignore a jump larger than this. Range 10–100 cm.</p><div class="cfg-row"><input type="range" id="tpSpike" min="10" max="100" value="40"/><input class="cfg-num" type="number" id="tpSpikeBox" min="10" max="100" value="40"/></div><div class="cfg-live"><span id="tpSpikeN">40</span> cm</div></div>
+          <div class="cfg-card"><div class="cfg-name">Slow zone</div><p class="cfg-desc">Shared safety: used by pull-over creep. Range 0–50 cm.</p><div class="cfg-row"><input type="range" id="tpSlowCm" min="0" max="50" value="20"/><input class="cfg-num" type="number" id="tpSlowCmBox" min="0" max="50" value="20"/></div><div class="cfg-live"><span id="tpSlowCmN">20</span> cm</div></div>
+          <div class="cfg-card"><div class="cfg-name">Slow creep</div><p class="cfg-desc">Shared safety: pull-over creep percent inside the slow zone. Range 10–100%.</p><div class="cfg-row"><input type="range" id="tpSlowPct" min="10" max="100" value="50"/><input class="cfg-num" type="number" id="tpSlowPctBox" min="10" max="100" value="50"/></div><div class="cfg-live"><span id="tpSlowPctN">50</span> %</div></div>
+          <div class="cfg-card"><div class="cfg-name">Ping gap</div><p class="cfg-desc">Shared safety: time between pings. Range 40–120 ms.</p><div class="cfg-row"><input type="range" id="tpPing" min="40" max="120" value="60"/><input class="cfg-num" type="number" id="tpPingBox" min="40" max="120" value="60"/></div><div class="cfg-live"><span id="tpPingN">60</span> ms</div></div>
         </div>
         <div class="row">
-          <label class="cap">Creep throttle
-            <input type="range" id="tpCreepPct" min="0" max="40" value="12"/>
-            <span class="capnum"><span id="tpCreepPctN">12</span>%</span>
-          </label>
-          <label class="cap">Creep time
-            <input type="range" id="tpCreepMs" min="0" max="5000" step="50" value="800"/>
-            <span class="capnum"><span id="tpCreepMsN">800</span> ms</span>
-          </label>
-          <label class="cap">Steer
-            <input type="range" id="tpSteer" min="5" max="80" value="35"/>
-            <span class="capnum"><span id="tpSteerN">35</span>%</span>
-          </label>
-        </div>
-        <div class="row">
-          <label class="cap">Turn throttle
-            <input type="range" id="tpTurnThr" min="0" max="40" value="10"/>
-            <span class="capnum"><span id="tpTurnThrN">10</span>%</span>
-          </label>
-          <label class="cap">Turn time
-            <input type="range" id="tpTurnMs" min="100" max="8000" step="50" value="1500"/>
-            <span class="capnum"><span id="tpTurnMsN">1500</span> ms</span>
-          </label>
-          <label class="cap">Straight throttle
-            <input type="range" id="tpStraightThr" min="0" max="40" value="0"/>
-            <span class="capnum"><span id="tpStraightThrN">0</span>%</span>
-          </label>
-          <label class="cap">Straight time
-            <input type="range" id="tpStraightMs" min="0" max="5000" step="50" value="400"/>
-            <span class="capnum"><span id="tpStraightMsN">400</span> ms</span>
-          </label>
-        </div>
-        <div class="row">
-          <button type="button" id="btnApplyTimedCfg" class="accent">Apply timed-pull params</button>
+          <button type="button" id="btnApplyTimedCfg" class="accent">Apply</button>
           <button type="button" id="btnReloadTimedCfg">Reload from board</button>
+          <span class="save-line" id="timedSaveLine"></span>
         </div>
       </section>
     </div>
@@ -1204,6 +1305,7 @@ PAGE = r"""<!DOCTYPE html>
     <div class="grid">
       <section class="panel full">
         <h2>Detection / auto-emergency</h2>
+        <p class="tab-sub">Arm CSI detection. Consecutive wrong predictions run the selected emergency action.</p>
         <div class="radio-group" role="radiogroup" aria-label="Emergency action">
           <div class="rg-label">Emergency action</div>
           <div class="rg-options">
@@ -1257,49 +1359,23 @@ PAGE = r"""<!DOCTYPE html>
           <button type="button" id="btnEmergAbort" class="bad">Gradual stop abort</button>
         </div>
         <p class="hint">Green = ready · Yellow = armed · Red = wrong/emergency. Consecutive <code>wrong</code> runs the selected emergency action (default: gradual stop). Gradual stop ends with latched STOP — use RESET. Do not run live_arrow_* while this owns the LEDs.</p>
-        <div class="row">
-          <label class="cap" id="detSideWrap" style="min-width:7rem;flex:0">Side
-            <select id="detSide" style="background:#12171c;color:var(--ink);border:1px solid var(--line);padding:.35rem">
-              <option value="RIGHT" selected>RIGHT</option>
-              <option value="LEFT">LEFT</option>
-            </select>
-          </label>
-          <label class="cap" id="detGradWrap">Ramp duration
-            <input type="range" id="detGradMs" min="500" max="10000" step="100" value="2500"/>
-            <span class="capnum"><span id="detGradMsN">2500</span> ms</span>
-          </label>
+        <div class="cfg-grid">
+          <div class="cfg-card" id="detSideWrap"><div class="cfg-name">Side</div><p class="cfg-desc">Pull side used when emergency mode is Pullover or Timed pull.</p><select id="detSide" style="background:#12171c;color:var(--ink);border:1px solid var(--line);padding:.35rem"><option value="RIGHT" selected>RIGHT</option><option value="LEFT">LEFT</option></select></div>
+          <div class="cfg-card" id="detGradWrap"><div class="cfg-name">Ramp duration</div><p class="cfg-desc">Gradual-stop ramp time used by Detection emergency. Range 500–10000 ms.</p><div class="cfg-row"><input type="range" id="detGradMs" min="500" max="10000" step="100" value="2500"/><input class="cfg-num" type="number" id="detGradMsBox" min="500" max="10000" value="2500"/></div><div class="cfg-live"><span id="detGradMsN">2500</span> ms</div></div>
+          <div class="cfg-card"><div class="cfg-name">Wrong streak N</div><p class="cfg-desc">Consecutive wrong predictions needed to trigger emergency. Range 2–30.</p><div class="cfg-row"><input type="range" id="detStreak" min="2" max="30" value="5"/><input class="cfg-num" type="number" id="detStreakBox" min="2" max="30" value="5"/></div><div class="cfg-live"><span id="detStreakN">5</span></div></div>
+          <div class="cfg-card"><div class="cfg-name">Confidence min</div><p class="cfg-desc">Ignore predictions below this confidence. Range 0.30–0.95.</p><div class="cfg-row"><input type="range" id="detConf" min="30" max="95" value="60"/><input class="cfg-num" type="number" id="detConfBox" min="30" max="95" value="60"/></div><div class="cfg-live"><span id="detConfN">0.60</span></div></div>
+          <div class="cfg-card"><div class="cfg-name">Cooldown</div><p class="cfg-desc">Wait this long after an emergency before another can fire. Range 3000–120000 ms.</p><div class="cfg-row"><input type="range" id="detCool" min="3000" max="120000" step="1000" value="15000"/><input class="cfg-num" type="number" id="detCoolBox" min="3000" max="120000" value="15000"/></div><div class="cfg-live"><span id="detCoolN">15000</span> ms</div></div>
+          <div class="cfg-card"><div class="cfg-name">Process every N</div><p class="cfg-desc">Run the model on every Nth camera frame. Range 1–10.</p><div class="cfg-row"><input type="range" id="detEvery" min="1" max="10" value="2"/><input class="cfg-num" type="number" id="detEveryBox" min="1" max="10" value="2"/></div><div class="cfg-live"><span id="detEveryN">2</span></div></div>
+          <div class="cfg-card"><div class="cfg-name">JPEG quality</div><p class="cfg-desc">Preview JPEG quality. Range 40–85.</p><div class="cfg-row"><input type="range" id="detJpeg" min="40" max="85" value="65"/><input class="cfg-num" type="number" id="detJpegBox" min="40" max="85" value="65"/></div><div class="cfg-live"><span id="detJpegN">65</span></div></div>
+          <div class="cfg-card"><div class="cfg-name">Auto emergency</div><p class="cfg-desc">When on, a wrong streak runs the selected emergency action.</p><label class="chk"><input type="checkbox" id="detAuto" checked/> Enabled</label></div>
+          <div class="cfg-card"><div class="cfg-name">Preview</div><p class="cfg-desc">Show the armed-only MJPEG preview on this tab.</p><label class="chk"><input type="checkbox" id="detPreview" checked/> Enabled</label></div>
+          <div class="cfg-card"><div class="cfg-name">none resets streak</div><p class="cfg-desc">A none/control prediction clears the wrong streak.</p><label class="chk"><input type="checkbox" id="detNoneReset" checked/> Enabled</label></div>
+          <div class="cfg-card"><div class="cfg-name">correct resets streak</div><p class="cfg-desc">A correct-way prediction clears the wrong streak.</p><label class="chk"><input type="checkbox" id="detCorrectReset" checked/> Enabled</label></div>
+          <div class="cfg-card"><div class="cfg-name">Disarm after emergency</div><p class="cfg-desc">Disarm detection after the emergency manoeuvre finishes.</p><label class="chk"><input type="checkbox" id="detDisarmAfter"/> Enabled</label></div>
         </div>
         <div class="row">
-          <label class="cap">Wrong streak N
-            <input type="range" id="detStreak" min="2" max="30" value="5"/>
-            <span class="capnum"><span id="detStreakN">5</span></span>
-          </label>
-          <label class="cap">Confidence min
-            <input type="range" id="detConf" min="30" max="95" value="60"/>
-            <span class="capnum"><span id="detConfN">0.60</span></span>
-          </label>
-          <label class="cap">Cooldownoldown
-            <input type="range" id="detCool" min="3000" max="120000" step="1000" value="15000"/>
-            <span class="capnum"><span id="detCoolN">15000</span> ms</span>
-          </label>
-          <label class="cap">Process every N
-            <input type="range" id="detEvery" min="1" max="10" value="2"/>
-            <span class="capnum"><span id="detEveryN">2</span></span>
-          </label>
-          <label class="cap">JPEG quality
-            <input type="range" id="detJpeg" min="40" max="85" value="65"/>
-            <span class="capnum"><span id="detJpegN">65</span></span>
-          </label>
-        </div>
-        <div class="row">
-          <label class="chk"><input type="checkbox" id="detAuto" checked/> Auto emergency</label>
-          <label class="chk"><input type="checkbox" id="detPreview" checked/> Preview</label>
-          <label class="chk"><input type="checkbox" id="detNoneReset" checked/> none resets streak</label>
-          <label class="chk"><input type="checkbox" id="detCorrectReset" checked/> correct resets streak</label>
-          <label class="chk"><input type="checkbox" id="detDisarmAfter"/> Disarm after emergency</label>
-        </div>
-        <div class="row">
-          <button type="button" id="btnDetCfg" class="accent">Apply detection cfg</button>
+          <button type="button" id="btnDetCfg" class="accent">Apply</button>
+          <span class="save-line" id="detSaveLine"></span>
         </div>
         <img id="detPreviewImg" class="preview" alt="detection preview (armed only)" src=""/>
       </section>
@@ -1310,6 +1386,7 @@ PAGE = r"""<!DOCTYPE html>
     <div class="grid">
       <section class="panel full">
         <h2>Turn indicators / hazards</h2>
+        <p class="tab-sub">Live lamp state plus hold and blink timing. GP6 left, GP7 right.</p>
         <p class="hint">RP2040 GP6 = left (LF+LR) · GP7 = right (RF+RR). Standard LEDs, 220 Ω each. Auto blinks on steer-hold or stopped+steer.</p>
         <div class="row">
           <span class="hint">State: <b id="indState">OFF</b> · <span id="indSource">AUTO</span></span>
@@ -1320,26 +1397,16 @@ PAGE = r"""<!DOCTYPE html>
           <button type="button" id="btnIndHazard" class="bad">Hazards</button>
           <button type="button" id="btnIndOff">Off</button>
         </div>
-        <div class="row">
-          <label class="chk"><input type="checkbox" id="indAuto" checked/> Auto signals</label>
+        <div class="cfg-grid">
+          <div class="cfg-card"><div class="cfg-name">Auto signals</div><p class="cfg-desc">Blink automatically from steer hold or stopped+steer.</p><label class="chk"><input type="checkbox" id="indAuto" checked/> Enabled</label></div>
+          <div class="cfg-card"><div class="cfg-name">Hold (moving)</div><p class="cfg-desc">Keep the indicator on this long after steer returns toward centre while moving. Range 500–10000 ms.</p><div class="cfg-row"><input type="range" id="indHold" min="500" max="10000" step="100" value="2000"/><input class="cfg-num" type="number" id="indHoldBox" min="500" max="10000" value="2000"/></div><div class="cfg-live"><span id="indHoldN">2000</span> ms</div></div>
+          <div class="cfg-card"><div class="cfg-name">Stopped hold</div><p class="cfg-desc">Keep the indicator on this long after stopping with steer held. Range 0–5000 ms.</p><div class="cfg-row"><input type="range" id="indStopped" min="0" max="5000" step="50" value="500"/><input class="cfg-num" type="number" id="indStoppedBox" min="0" max="5000" value="500"/></div><div class="cfg-live"><span id="indStoppedN">500</span> ms</div></div>
+          <div class="cfg-card"><div class="cfg-name">Blink half-period</div><p class="cfg-desc">On/off half-cycle of the blink. Range 100–1000 ms.</p><div class="cfg-row"><input type="range" id="indBlink" min="100" max="1000" step="50" value="400"/><input class="cfg-num" type="number" id="indBlinkBox" min="100" max="1000" value="400"/></div><div class="cfg-live"><span id="indBlinkN">400</span> ms</div></div>
         </div>
         <div class="row">
-          <label class="cap">Hold (moving)
-            <input type="range" id="indHold" min="500" max="10000" step="100" value="2000"/>
-            <span class="capnum"><span id="indHoldN">2000</span> ms</span>
-          </label>
-          <label class="cap">Stopped hold
-            <input type="range" id="indStopped" min="0" max="5000" step="50" value="500"/>
-            <span class="capnum"><span id="indStoppedN">500</span> ms</span>
-          </label>
-          <label class="cap">Blink half-period
-            <input type="range" id="indBlink" min="100" max="1000" step="50" value="400"/>
-            <span class="capnum"><span id="indBlinkN">400</span> ms</span>
-          </label>
-        </div>
-        <div class="row">
-          <button type="button" id="btnIndCfg" class="accent">Apply indicator cfg</button>
+          <button type="button" id="btnIndCfg" class="accent">Apply</button>
           <button type="button" id="btnIndReload">Reload from board</button>
+          <span class="save-line" id="indSaveLine"></span>
         </div>
       </section>
     </div>
@@ -1349,6 +1416,7 @@ PAGE = r"""<!DOCTYPE html>
     <div class="train-grid">
       <section class="panel">
         <h2>Train — CSI capture</h2>
+        <p class="tab-sub">Capture CSI bursts for Teachable Machine, then upload the quantized model.</p>
         <div id="trainBanner" class="train-banner">Detection is armed — Start preview will disarm it so Train can use the CSI camera.</div>
         <div class="row">
           <button type="button" id="btnTrainPrevOn" class="ok">Start preview</button>
@@ -1365,21 +1433,14 @@ PAGE = r"""<!DOCTYPE html>
               <option value="Contrl">Contrl (empty/control)</option>
             </select>
           </label>
-          <label class="cap">Duration
-            <input type="range" id="trainDur" min="5" max="120" value="30"/>
-            <span class="capnum"><span id="trainDurN">30</span> s</span>
-          </label>
-          <label class="cap">Rate
-            <input type="range" id="trainFps" min="1" max="5" step="0.5" value="2"/>
-            <span class="capnum"><span id="trainFpsN">2</span> fps</span>
-          </label>
-          <label class="cap">JPEG quality
-            <input type="range" id="trainJpeg" min="60" max="95" value="85"/>
-            <span class="capnum"><span id="trainJpegN">85</span></span>
-          </label>
+        </div>
+        <div class="cfg-grid">
+          <div class="cfg-card"><div class="cfg-name">Duration</div><p class="cfg-desc">Burst length in seconds. Range 5–120 s.</p><div class="cfg-row"><input type="range" id="trainDur" min="5" max="120" value="30"/><input class="cfg-num" type="number" id="trainDurBox" min="5" max="120" value="30"/></div><div class="cfg-live"><span id="trainDurN">30</span> s</div></div>
+          <div class="cfg-card"><div class="cfg-name">Rate</div><p class="cfg-desc">Capture frames per second during a burst. Range 1–5 fps.</p><div class="cfg-row"><input type="range" id="trainFps" min="1" max="5" step="0.5" value="2"/><input class="cfg-num" type="number" id="trainFpsBox" min="1" max="5" step="0.5" value="2"/></div><div class="cfg-live"><span id="trainFpsN">2</span> fps</div></div>
+          <div class="cfg-card"><div class="cfg-name">JPEG quality</div><p class="cfg-desc">Saved image quality. Range 60–95.</p><div class="cfg-row"><input type="range" id="trainJpeg" min="60" max="95" value="85"/><input class="cfg-num" type="number" id="trainJpegBox" min="60" max="95" value="85"/></div><div class="cfg-live"><span id="trainJpegN">85</span></div></div>
         </div>
         <div class="row">
-          <button type="button" id="btnTrainCfg" class="accent">Apply burst cfg</button>
+          <button type="button" id="btnTrainCfg" class="accent">Apply</button>
           <span class="hint" id="trainEst">Est. ~60 images / burst</span>
           <span class="hint" id="trainBurstStatus">Burst idle</span>
         </div>
@@ -1441,23 +1502,15 @@ PAGE = r"""<!DOCTYPE html>
     <div class="grid">
       <section class="panel full">
         <h2>Virtual joystick</h2>
+        <p class="tab-sub">Pi control, throttle caps, and joystick pulse length.</p>
         <div class="row">
           <button type="button" id="btnPiOn" class="ok">Pi control ON</button>
           <button type="button" id="btnPiOff" class="bad">Pi control OFF</button>
         </div>
-        <div class="row">
-          <label class="cap">Forward cap
-            <input type="range" id="capFwd" min="0" max="100" value="25"/>
-            <span class="capnum"><span id="capFwdN">25</span>%</span>
-          </label>
-          <label class="cap">Reverse cap
-            <input type="range" id="capRev" min="0" max="100" value="25"/>
-            <span class="capnum"><span id="capRevN">25</span>%</span>
-          </label>
-          <label class="cap">Pulse duration
-            <input type="range" id="joyMs" min="80" max="800" step="20" value="280"/>
-            <span class="capnum"><span id="joyMsN">280</span> ms</span>
-          </label>
+        <div class="cfg-grid">
+          <div class="cfg-card"><div class="cfg-name">Forward cap</div><p class="cfg-desc">Maximum forward throttle pulse as a percent of RC range. Range 0–100%.</p><div class="cfg-row"><input type="range" id="capFwd" min="0" max="100" value="25"/><input class="cfg-num" type="number" id="capFwdBox" min="0" max="100" value="25"/></div><div class="cfg-live"><span id="capFwdN">25</span> %</div></div>
+          <div class="cfg-card"><div class="cfg-name">Reverse cap</div><p class="cfg-desc">Maximum reverse throttle pulse as a percent of RC range. Range 0–100%.</p><div class="cfg-row"><input type="range" id="capRev" min="0" max="100" value="25"/><input class="cfg-num" type="number" id="capRevBox" min="0" max="100" value="25"/></div><div class="cfg-live"><span id="capRevN">25</span> %</div></div>
+          <div class="cfg-card"><div class="cfg-name">Pulse duration</div><p class="cfg-desc">Length of each joystick DRIVE pulse. Range 80–800 ms.</p><div class="cfg-row"><input type="range" id="joyMs" min="80" max="800" step="20" value="280"/><input class="cfg-num" type="number" id="joyMsBox" min="80" max="800" value="280"/></div><div class="cfg-live"><span id="joyMsN">280</span> ms</div></div>
         </div>
         <div class="row">
           <button type="button" id="btnApplyCaps" class="accent">Apply caps</button>
@@ -1473,6 +1526,14 @@ PAGE = r"""<!DOCTYPE html>
   <div class="tab-panel" id="tab-log">
     <section class="panel">
       <h2>Event log</h2>
+      <p class="tab-sub">Newest first. BLIND and other ERR lines use the error colour.</p>
+      <div class="log-tools">
+        <button type="button" class="log-filter active" data-filter="all">All</button>
+        <button type="button" class="log-filter" data-filter="err">Errors</button>
+        <button type="button" class="log-filter" data-filter="manoeuvre">Manoeuvre</button>
+        <button type="button" class="log-filter" data-filter="settings">Settings</button>
+        <button type="button" id="btnLogClear">Clear</button>
+      </div>
       <pre id="log"></pre>
     </section>
   </div>
@@ -1514,6 +1575,116 @@ function setMeter(id, cm) {
   el.classList.toggle("dead", !live);
 }
 
+const appliedVals = {};
+let logFilter = "all";
+let lastLog = [];
+
+function boxId(id) { return id + "Box"; }
+
+function setCardValue(id, nid, val) {
+  if (val === undefined || val === null || !$(id)) return;
+  const skip = document.activeElement && document.activeElement.id;
+  if (skip === id || skip === boxId(id)) return;
+  $(id).value = val;
+  if ($(boxId(id))) $(boxId(id)).value = val;
+  if (nid && $(nid)) $(nid).textContent = val;
+  appliedVals[id] = String(val);
+  markCardDirty(id);
+}
+
+function markCardDirty(id) {
+  const el = $(id);
+  if (!el) return;
+  const card = el.closest(".cfg-card");
+  if (!card) return;
+  const applied = appliedVals[id];
+  card.classList.toggle("dirty", applied !== undefined && String(el.value) !== String(applied));
+}
+
+function bindCard(id, nid, fmt) {
+  const sl = $(id);
+  if (!sl) return;
+  const box = $(boxId(id));
+  const apply = (src) => {
+    let v = src.value;
+    sl.value = v;
+    if (box) box.value = v;
+    if (nid && $(nid)) $(nid).textContent = fmt ? fmt(v) : v;
+    markCardDirty(id);
+  };
+  sl.oninput = () => apply(sl);
+  if (box) box.oninput = () => apply(box);
+}
+
+function bindAllCards() {
+  const ids = [
+    ["ssBlind","ssBlindN"],["ssHold","ssHoldN"],["ssSpike","ssSpikeN"],
+    ["ssSlowCm","ssSlowCmN"],["ssSlowPct","ssSlowPctN"],["ssPing","ssPingN"],
+    ["poSide","poSideN"],["poBand","poBandN"],["poFront","poFrontN"],
+    ["poCreep","poCreepN"],["poSteer","poSteerN"],["poStable","poStableN"],
+    ["poTimeout","poTimeoutN"],["poBlind","poBlindN"],["poHold","poHoldN"],
+    ["poSpike","poSpikeN"],["poSlowCm","poSlowCmN"],["poSlowPct","poSlowPctN"],
+    ["poPing","poPingN"],
+    ["tpInterrupt","tpInterruptN"],["tpCreepPct","tpCreepPctN"],["tpCreepMs","tpCreepMsN"],
+    ["tpSteer","tpSteerN"],["tpTurnThr","tpTurnThrN"],["tpTurnMs","tpTurnMsN"],
+    ["tpStraightThr","tpStraightThrN"],["tpStraightMs","tpStraightMsN"],
+    ["tpBlind","tpBlindN"],["tpHold","tpHoldN"],["tpSpike","tpSpikeN"],
+    ["tpSlowCm","tpSlowCmN"],["tpSlowPct","tpSlowPctN"],["tpPing","tpPingN"],
+    ["gsDur","gsDurN"],["detGradMs","detGradMsN"],["detStreak","detStreakN"],
+    ["detCool","detCoolN"],["detEvery","detEveryN"],["detJpeg","detJpegN"],
+    ["indHold","indHoldN"],["indStopped","indStoppedN"],["indBlink","indBlinkN"],
+    ["trainDur","trainDurN"],["trainFps","trainFpsN"],["trainJpeg","trainJpegN"],
+    ["capFwd","capFwdN"],["capRev","capRevN"],["joyMs","joyMsN"],
+  ];
+  ids.forEach(([id, nid]) => bindCard(id, nid));
+  bindCard("detConf", "detConfN", (v) => (Number(v)/100).toFixed(2));
+}
+
+function safetyPayload(prefix) {
+  return {
+    blind_ms: +$(prefix + "Blind").value,
+    hold_ms: +$(prefix + "Hold").value,
+    spike_cm: +$(prefix + "Spike").value,
+    slow_cm: +$(prefix + "SlowCm").value,
+    slow_pct: +$(prefix + "SlowPct").value,
+    ping_gap_ms: +$(prefix + "Ping").value,
+  };
+}
+
+function syncSafety(sf) {
+  if (!sf) return;
+  const groups = [
+    ["ss", {blind:"Blind", hold:"Hold", spike:"Spike", slowCm:"SlowCm", slowPct:"SlowPct", ping:"Ping"}],
+    ["po", {blind:"Blind", hold:"Hold", spike:"Spike", slowCm:"SlowCm", slowPct:"SlowPct", ping:"Ping"}],
+    ["tp", {blind:"Blind", hold:"Hold", spike:"Spike", slowCm:"SlowCm", slowPct:"SlowPct", ping:"Ping"}],
+  ];
+  const map = [
+    ["Blind", "blind_ms"], ["Hold", "hold_ms"], ["Spike", "spike_cm"],
+    ["SlowCm", "slow_cm"], ["SlowPct", "slow_pct"], ["Ping", "ping_gap_ms"],
+  ];
+  groups.forEach(([prefix]) => {
+    map.forEach(([suf, key]) => setCardValue(prefix + suf, prefix + suf + "N", sf[key]));
+  });
+}
+
+function renderLog(lines) {
+  lastLog = lines || [];
+  const el = $("log");
+  if (!el) return;
+  const filtered = lastLog.filter(line => {
+    const u = String(line).toUpperCase();
+    if (logFilter === "err") return u.includes("ERR") || u.includes("BLIND") || u.includes("WARN");
+    if (logFilter === "manoeuvre") return /PULLOVER|TIMEDPULL|GRADSTOP|DONE,/.test(u);
+    if (logFilter === "settings") return /CFG|SET|SAFETY|SETTINGS/.test(u);
+    return true;
+  });
+  el.innerHTML = filtered.map(line => {
+    const u = String(line).toUpperCase();
+    const cls = (u.includes("ERR") || u.includes("BLIND")) ? "errline" : "";
+    return `<div class="${cls}">${String(line).replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]))}</div>`;
+  }).join("");
+}
+
 function syncPullSliders(p) {
   if (!p) return;
   const map = [
@@ -1526,10 +1697,7 @@ function syncPullSliders(p) {
     ["poTimeout", "poTimeoutN", "timeout"],
   ];
   for (const [id, nid, key] of map) {
-    if (p[key] === undefined || p[key] === null) continue;
-    if (document.activeElement && document.activeElement.id === id) continue;
-    $(id).value = p[key];
-    $(nid).textContent = p[key];
+    setCardValue(id, nid, p[key]);
   }
 }
 
@@ -1563,7 +1731,11 @@ function render(s) {
   $("statusKv").innerHTML = kv.map(([k,v]) =>
     `<div class="stat"><span class="k">${k}</span><span class="v">${v}</span></div>`
   ).join("");
+  if ($("uartReady")) {
+    $("uartReady").textContent = s.uart_ready ? "UART ready" : "UART down";
+  }
   syncPullSliders(p);
+  syncSafety(s.sonar_safety);
   syncTimedPull(s.timed_pull);
   syncGradStop(s.gradual_stop, s.detection_cfg);
   syncDetCfg(s.detection_cfg);
@@ -1612,12 +1784,12 @@ function render(s) {
     mtxt += ` · WARN unknown: ${ms.unknown_labels.join(", ")}`;
   }
   $("trainModelStatus").textContent = mtxt;
-  if (typeof s.joystick_ms === "number" &&
-      !(document.activeElement && document.activeElement.id === "joyMs")) {
-    $("joyMs").value = s.joystick_ms;
-    $("joyMsN").textContent = s.joystick_ms;
+  if (typeof s.joystick_ms === "number") {
+    setCardValue("joyMs", "joyMsN", s.joystick_ms);
   }
-  if (s.log && s.log.length) $("log").textContent = s.log.join("\n");
+  if (typeof s.forward_cap === "number") setCardValue("capFwd", "capFwdN", s.forward_cap);
+  if (typeof s.reverse_cap === "number") setCardValue("capRev", "capRevN", s.reverse_cap);
+  if (s.log) renderLog(s.log);
   if (s.error) setErr(s.error); else if (!s.error) { /* keep last until cleared */ }
   if (s.detection_error) setErr(s.detection_error);
   if (s.train_error) setErr(s.train_error);
@@ -1628,38 +1800,26 @@ function syncTrainCfg(c) {
   if (!c) return;
   const skip = document.activeElement && document.activeElement.id;
   if (skip !== "trainClass" && c.class_name) $("trainClass").value = c.class_name;
-  if (skip !== "trainDur" && c.duration_s !== undefined) {
-    $("trainDur").value = c.duration_s;
-    $("trainDurN").textContent = c.duration_s;
-  }
-  if (skip !== "trainFps" && c.fps !== undefined) {
-    $("trainFps").value = c.fps;
-    $("trainFpsN").textContent = c.fps;
-  }
-  if (skip !== "trainJpeg" && c.jpeg_quality !== undefined) {
-    $("trainJpeg").value = c.jpeg_quality;
-    $("trainJpegN").textContent = c.jpeg_quality;
-  }
+  if (c.duration_s !== undefined) setCardValue("trainDur", "trainDurN", c.duration_s);
+  if (c.fps !== undefined) setCardValue("trainFps", "trainFpsN", c.fps);
+  if (c.jpeg_quality !== undefined) setCardValue("trainJpeg", "trainJpegN", c.jpeg_quality);
 }
 
 function syncDetCfg(c) {
   if (!c) return;
   const skip = document.activeElement && document.activeElement.id;
-  const set = (id, nid, val, fmt) => {
-    if (val === undefined || val === null) return;
-    if (skip === id) return;
-    $(id).value = val;
-    if (nid) $(nid).textContent = fmt ? fmt(val) : val;
-  };
-  set("detStreak", "detStreakN", c.wrong_streak_n);
-  if (c.confidence_min !== undefined && skip !== "detConf") {
-    $("detConf").value = Math.round(c.confidence_min * 100);
-    $("detConfN").textContent = Number(c.confidence_min).toFixed(2);
+  setCardValue("detStreak", "detStreakN", c.wrong_streak_n);
+  if (c.confidence_min !== undefined) {
+    const pct = Math.round(c.confidence_min * 100);
+    setCardValue("detConf", "detConfN", pct);
+    if ($("detConfN") && document.activeElement && document.activeElement.id !== "detConf" && document.activeElement.id !== "detConfBox") {
+      $("detConfN").textContent = Number(c.confidence_min).toFixed(2);
+    }
   }
-  set("detCool", "detCoolN", c.cooldown_ms);
-  set("detEvery", "detEveryN", c.process_every_n);
-  set("detJpeg", "detJpegN", c.jpeg_quality);
-  set("detGradMs", "detGradMsN", c.gradual_stop_ms);
+  setCardValue("detCool", "detCoolN", c.cooldown_ms);
+  setCardValue("detEvery", "detEveryN", c.process_every_n);
+  setCardValue("detJpeg", "detJpegN", c.jpeg_quality);
+  setCardValue("detGradMs", "detGradMsN", c.gradual_stop_ms);
   if (c.emergency_mode && skip !== "detEmergGrad" && skip !== "detEmergPull" && skip !== "detEmergTimed") {
     const em = c.emergency_mode;
     $("detEmergGrad").checked = em === "GRADUAL_STOP";
@@ -1708,34 +1868,25 @@ function syncEmergModeUi() {
 function syncTimedPull(tp) {
   if (!tp) return;
   const skip = document.activeElement && document.activeElement.id;
-  const set = (id, nid, val) => {
-    if (val === undefined || val === null || skip === id) return;
-    if (!$(id)) return;
-    $(id).value = val;
-    if (nid) $(nid).textContent = val;
-  };
   if (skip !== "tpSonar" && tp.sonar_interrupt !== undefined) {
     $("tpSonar").checked = !!tp.sonar_interrupt;
   }
-  set("tpInterrupt", "tpInterruptN", tp.interrupt_cm);
-  set("tpCreepPct", "tpCreepPctN", tp.creep_pct);
-  set("tpCreepMs", "tpCreepMsN", tp.creep_ms);
-  set("tpSteer", "tpSteerN", tp.steer_pct);
-  set("tpTurnThr", "tpTurnThrN", tp.turn_thr_pct);
-  set("tpTurnMs", "tpTurnMsN", tp.turn_ms);
-  set("tpStraightThr", "tpStraightThrN", tp.straight_thr_pct);
-  set("tpStraightMs", "tpStraightMsN", tp.straight_ms);
+  setCardValue("tpInterrupt", "tpInterruptN", tp.interrupt_cm);
+  setCardValue("tpCreepPct", "tpCreepPctN", tp.creep_pct);
+  setCardValue("tpCreepMs", "tpCreepMsN", tp.creep_ms);
+  setCardValue("tpSteer", "tpSteerN", tp.steer_pct);
+  setCardValue("tpTurnThr", "tpTurnThrN", tp.turn_thr_pct);
+  setCardValue("tpTurnMs", "tpTurnMsN", tp.turn_ms);
+  setCardValue("tpStraightThr", "tpStraightThrN", tp.straight_thr_pct);
+  setCardValue("tpStraightMs", "tpStraightMsN", tp.straight_ms);
 }
 
 function syncGradStop(gs, det) {
   const skip = document.activeElement && document.activeElement.id;
   let ms = gs && gs.duration_ms;
   if (ms === undefined && det) ms = det.gradual_stop_ms;
-  if (ms === undefined || skip === "gsDur") return;
-  if ($("gsDur")) {
-    $("gsDur").value = ms;
-    $("gsDurN").textContent = ms;
-  }
+  if (ms === undefined) return;
+  setCardValue("gsDur", "gsDurN", ms);
 }
 
 function syncIndicator(ind) {
@@ -1744,14 +1895,9 @@ function syncIndicator(ind) {
   if ($("indState")) $("indState").textContent = ind.mode || "OFF";
   if ($("indSource")) $("indSource").textContent = ind.source || "AUTO";
   if (skip !== "indAuto" && ind.auto !== undefined) $("indAuto").checked = !!ind.auto;
-  const set = (id, nid, val) => {
-    if (val === undefined || val === null || skip === id) return;
-    $(id).value = val;
-    if (nid) $(nid).textContent = val;
-  };
-  set("indHold", "indHoldN", ind.hold);
-  set("indStopped", "indStoppedN", ind.stopped_hold);
-  set("indBlink", "indBlinkN", ind.blink);
+  setCardValue("indHold", "indHoldN", ind.hold);
+  setCardValue("indStopped", "indStoppedN", ind.stopped_hold);
+  setCardValue("indBlink", "indBlinkN", ind.blink);
 }
 
 async function api(path, opts={}) {
@@ -1783,10 +1929,22 @@ const pullR = () => post("/api/pullover/right");
 const pullAbort = () => post("/api/pullover/abort");
 $("btnPullL").onclick = pullL;
 $("btnPullR").onclick = pullR;
-$("btnPullAbort").onclick = pullAbort;
+$("btnPullAbort").onclick = async () => {
+  try {
+    const s = await api("/api/state");
+    if (s.mode === "TIMEDPULL") return post("/api/timedpull/abort");
+    if (s.mode === "GRADSTOP") return post("/api/gradstop/abort");
+    return post("/api/pullover/abort");
+  } catch (e) {
+    setErr(e.message);
+  }
+};
 $("btnPullL2").onclick = pullL;
 $("btnPullR2").onclick = pullR;
 $("btnPullAbort2").onclick = pullAbort;
+if ($("btnTimedLq")) $("btnTimedLq").onclick = () => post("/api/timedpull/left");
+if ($("btnTimedRq")) $("btnTimedRq").onclick = () => post("/api/timedpull/right");
+if ($("btnGradRunQ")) $("btnGradRunQ").onclick = () => post("/api/gradstop");
 $("btnStop").onclick = () => post("/api/stop");
 $("btnReset").onclick = () => post("/api/reset");
 $("btnManual").onclick = () => post("/api/manual");
@@ -1813,48 +1971,51 @@ $("btnDetArm2").onclick = detArm;
 $("btnDetDisarm2").onclick = detDisarm;
 
 function syncCapLabels() {
-  $("capFwdN").textContent = $("capFwd").value;
-  $("capRevN").textContent = $("capRev").value;
+  if ($("capFwdN")) $("capFwdN").textContent = $("capFwd").value;
+  if ($("capRevN")) $("capRevN").textContent = $("capRev").value;
 }
-$("capFwd").oninput = syncCapLabels;
-$("capRev").oninput = syncCapLabels;
 $("btnApplyCaps").onclick = () => post("/api/caps", {
   forward: +$("capFwd").value,
   reverse: +$("capRev").value,
 });
 
 function bindPullLabel(id, nid) {
-  $(id).oninput = () => { $(nid).textContent = $(id).value; };
+  if (!$(id)) return;
+  $(id).oninput = () => { if ($(nid)) $(nid).textContent = $(id).value; };
 }
-bindPullLabel("poSide", "poSideN");
-bindPullLabel("poBand", "poBandN");
-bindPullLabel("poFront", "poFrontN");
-bindPullLabel("poCreep", "poCreepN");
-bindPullLabel("poSteer", "poSteerN");
-bindPullLabel("poStable", "poStableN");
-bindPullLabel("poTimeout", "poTimeoutN");
-$("joyMs").oninput = () => { $("joyMsN").textContent = $("joyMs").value; };
+bindAllCards();
 
-$("btnApplyPullCfg").onclick = () => post("/api/pullover/cfg", {
-  side: +$("poSide").value,
-  band: +$("poBand").value,
-  front: +$("poFront").value,
-  creep: +$("poCreep").value,
-  steer: +$("poSteer").value,
-  stable: +$("poStable").value,
-  timeout: +$("poTimeout").value,
-});
+$("btnApplyPullCfg").onclick = async () => {
+  try {
+    await post("/api/pullover/cfg", {
+      side: +$("poSide").value,
+      band: +$("poBand").value,
+      front: +$("poFront").value,
+      creep: +$("poCreep").value,
+      steer: +$("poSteer").value,
+      stable: +$("poStable").value,
+      timeout: +$("poTimeout").value,
+      ...safetyPayload("po"),
+    });
+    if ($("pullSaveLine")) $("pullSaveLine").textContent = "Saved";
+  } catch (e) {
+    if ($("pullSaveLine")) $("pullSaveLine").textContent = e.message;
+  }
+};
 $("btnReloadPullCfg").onclick = () => post("/api/pullover/cfg/reload");
+$("btnApplySonarSafety").onclick = async () => {
+  try {
+    await post("/api/sonar/safety", safetyPayload("ss"));
+    if ($("sonarSaveLine")) $("sonarSaveLine").textContent = "Saved";
+  } catch (e) {
+    if ($("sonarSaveLine")) $("sonarSaveLine").textContent = e.message;
+  }
+};
+$("btnReloadSonarSafety").onclick = () => post("/api/sonar/safety/reload");
 $("btnApplyJoyMs").onclick = () => post("/api/joystick/ms", {
   duration_ms: +$("joyMs").value,
 });
 
-$("detStreak").oninput = () => { $("detStreakN").textContent = $("detStreak").value; };
-$("detConf").oninput = () => { $("detConfN").textContent = (+$("detConf").value/100).toFixed(2); };
-$("detCool").oninput = () => { $("detCoolN").textContent = $("detCool").value; };
-$("detEvery").oninput = () => { $("detEveryN").textContent = $("detEvery").value; };
-$("detJpeg").oninput = () => { $("detJpegN").textContent = $("detJpeg").value; };
-$("detGradMs").oninput = () => { $("detGradMsN").textContent = $("detGradMs").value; };
 document.querySelectorAll('input[name="detEmergMode"]').forEach(r => {
   r.onchange = syncEmergModeUi;
 });
@@ -1877,9 +2038,6 @@ $("btnDetCfg").onclick = () => post("/api/detection/cfg", {
   disarm_after_pullover: $("detDisarmAfter").checked,
 });
 
-bindPullLabel("indHold", "indHoldN");
-bindPullLabel("indStopped", "indStoppedN");
-bindPullLabel("indBlink", "indBlinkN");
 $("btnIndLeft").onclick = () => post("/api/indicator/left");
 $("btnIndRight").onclick = () => post("/api/indicator/right");
 $("btnIndHazard").onclick = () => post("/api/indicator/hazard");
@@ -1906,45 +2064,53 @@ $("btnEmergAbort").onclick = () => {
   return post("/api/gradstop/abort");
 };
 
-bindPullLabel("tpInterrupt", "tpInterruptN");
-bindPullLabel("tpCreepPct", "tpCreepPctN");
-bindPullLabel("tpCreepMs", "tpCreepMsN");
-bindPullLabel("tpSteer", "tpSteerN");
-bindPullLabel("tpTurnThr", "tpTurnThrN");
-bindPullLabel("tpTurnMs", "tpTurnMsN");
-bindPullLabel("tpStraightThr", "tpStraightThrN");
-bindPullLabel("tpStraightMs", "tpStraightMsN");
 $("btnTimedL").onclick = () => post("/api/timedpull/left");
 $("btnTimedR").onclick = () => post("/api/timedpull/right");
 $("btnTimedAbort").onclick = () => post("/api/timedpull/abort");
-$("btnApplyTimedCfg").onclick = () => post("/api/timedpull/cfg", {
-  creep_pct: +$("tpCreepPct").value,
-  creep_ms: +$("tpCreepMs").value,
-  steer_pct: +$("tpSteer").value,
-  turn_thr_pct: +$("tpTurnThr").value,
-  turn_ms: +$("tpTurnMs").value,
-  straight_thr_pct: +$("tpStraightThr").value,
-  straight_ms: +$("tpStraightMs").value,
-  sonar_interrupt: $("tpSonar").checked,
-  interrupt_cm: +$("tpInterrupt").value,
-});
-$("btnReloadTimedCfg").onclick = () => post("/api/timedpull/cfg/reload");
+$("btnApplyTimedCfg").onclick = async () => {
+  try {
+    await post("/api/timedpull/cfg", {
+      creep_pct: +$("tpCreepPct").value,
+      creep_ms: +$("tpCreepMs").value,
+      steer_pct: +$("tpSteer").value,
+      turn_thr_pct: +$("tpTurnThr").value,
+      turn_ms: +$("tpTurnMs").value,
+      straight_thr_pct: +$("tpStraightThr").value,
+      straight_ms: +$("tpStraightMs").value,
+      sonar_interrupt: $("tpSonar").checked,
+      interrupt_cm: +$("tpInterrupt").value,
+    });
+    await post("/api/sonar/safety", safetyPayload("tp"));
+    if ($("timedSaveLine")) $("timedSaveLine").textContent = "Saved";
+  } catch (e) {
+    if ($("timedSaveLine")) $("timedSaveLine").textContent = e.message;
+  }
+};
+$("btnReloadTimedCfg").onclick = async () => {
+  await post("/api/timedpull/cfg/reload");
+  await post("/api/sonar/safety/reload");
+};
 
-bindPullLabel("gsDur", "gsDurN");
 $("btnGradRun").onclick = () => post("/api/gradstop");
 $("btnGradAbort").onclick = () => post("/api/gradstop/abort");
-$("btnApplyGradCfg").onclick = () => post("/api/gradstop/cfg", {
-  duration_ms: +$("gsDur").value,
-});
+$("btnApplyGradCfg").onclick = async () => {
+  try {
+    await post("/api/gradstop/cfg", { duration_ms: +$("gsDur").value });
+    if ($("gradSaveLine")) $("gradSaveLine").textContent = "Saved";
+  } catch (e) {
+    if ($("gradSaveLine")) $("gradSaveLine").textContent = e.message;
+  }
+};
 $("btnReloadGradCfg").onclick = () => post("/api/gradstop/cfg/reload");
 
 function updateTrainEst() {
   const n = Math.round((+$("trainDur").value) * (+$("trainFps").value));
   $("trainEst").textContent = `Est. ~${n} images / burst`;
 }
-$("trainDur").oninput = () => { $("trainDurN").textContent = $("trainDur").value; updateTrainEst(); };
-$("trainFps").oninput = () => { $("trainFpsN").textContent = $("trainFps").value; updateTrainEst(); };
-$("trainJpeg").oninput = () => { $("trainJpegN").textContent = $("trainJpeg").value; };
+$("trainDur").addEventListener("input", updateTrainEst);
+$("trainFps").addEventListener("input", updateTrainEst);
+if ($("trainDurBox")) $("trainDurBox").addEventListener("input", updateTrainEst);
+if ($("trainFpsBox")) $("trainFpsBox").addEventListener("input", updateTrainEst);
 $("btnTrainCfg").onclick = () => post("/api/train/cfg", {
   class_name: $("trainClass").value,
   duration_s: +$("trainDur").value,
@@ -2059,6 +2225,15 @@ wrap.addEventListener("touchend", onUp);
 const es = new EventSource("/api/stream");
 es.onmessage = (ev) => { try { render(JSON.parse(ev.data)); } catch(_){} };
 es.onerror = () => { $("joyRead").textContent = "stream reconnecting…"; };
+
+document.querySelectorAll(".log-filter").forEach(btn => {
+  btn.onclick = () => {
+    logFilter = btn.dataset.filter || "all";
+    document.querySelectorAll(".log-filter").forEach(b => b.classList.toggle("active", b === btn));
+    renderLog(lastLog);
+  };
+});
+if ($("btnLogClear")) $("btnLogClear").onclick = () => { lastLog = []; renderLog([]); };
 
 post("/api/status").catch(() => {});
 syncCapLabels();
@@ -2275,6 +2450,34 @@ def api_joystick_ms():
         return _err(exc)
 
 
+def _split_pullover_cfg(cfg: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+    pull = {k: cfg[k] for k in PULLOVER_KEYS if k in cfg}
+    safety = dict(SONAR_SAFETY_DEFAULTS)
+    with _lock:
+        safety.update(_state.get("sonar_safety") or {})
+    for key in SONAR_SAFETY_KEYS:
+        if key in cfg:
+            safety[key] = int(cfg[key])
+    return pull, safety
+
+
+def _apply_sonar_safety(data: dict[str, Any]) -> dict[str, int]:
+    c = _get_client()
+    for key in SONAR_SAFETY_KEYS:
+        if key not in data:
+            continue
+        lo, hi = SONAR_SAFETY_CLAMP[key]
+        val = int(data[key])
+        val = max(lo, min(hi, val))
+        c.pullover_set(SONAR_SAFETY_SET_KEY[key], val)
+    cfg = c.pullover_cfg()
+    _pull, safety = _split_pullover_cfg(cfg)
+    with _lock:
+        _state["sonar_safety"] = safety
+        _state["error"] = None
+    return safety
+
+
 def _apply_pullover_cfg(data: dict[str, Any]) -> dict[str, int]:
     c = _get_client()
     applied: dict[str, int] = {}
@@ -2286,20 +2489,26 @@ def _apply_pullover_cfg(data: dict[str, Any]) -> dict[str, int]:
         val = max(lo, min(hi, val))
         c.pullover_set(PULLOVER_SET_KEY[key], val)
         applied[key] = val
+    if any(k in data for k in SONAR_SAFETY_KEYS):
+        _apply_sonar_safety(data)
     cfg = c.pullover_cfg()
+    pull, safety = _split_pullover_cfg(cfg)
     with _lock:
-        _state["pullover"] = cfg
+        _state["pullover"] = pull
+        _state["sonar_safety"] = safety
         _state["error"] = None
-    return cfg
+    return pull
 
 
 def _reload_pullover_cfg() -> dict[str, int]:
     c = _get_client()
     cfg = c.pullover_cfg()
+    pull, safety = _split_pullover_cfg(cfg)
     with _lock:
-        _state["pullover"] = cfg
+        _state["pullover"] = pull
+        _state["sonar_safety"] = safety
         _state["error"] = None
-    return cfg
+    return pull
 
 
 @app.post("/api/pullover/cfg")
@@ -2326,6 +2535,39 @@ def api_pullover_cfg_reload():
             "OK,PULLOVER,CFG,"
             f"{cfg['side']},{cfg['band']},{cfg['front']},"
             f"{cfg['creep']},{cfg['steer']},{cfg['stable']},{cfg['timeout']}"
+        )
+        return jsonify(_snapshot())
+    except Exception as exc:
+        return _err(exc)
+
+
+@app.post("/api/sonar/safety")
+def api_sonar_safety():
+    try:
+        data = request.get_json(force=True, silent=True) or {}
+        with _cmd_lock:
+            safety = _apply_sonar_safety(data)
+        _push_log(
+            "OK,SONAR,SAFETY,"
+            f"{safety['blind_ms']},{safety['hold_ms']},{safety['spike_cm']},"
+            f"{safety['slow_cm']},{safety['slow_pct']},{safety['ping_gap_ms']}"
+        )
+        _persist_dashboard_settings()
+        return jsonify(_snapshot())
+    except Exception as exc:
+        return _err(exc)
+
+
+@app.post("/api/sonar/safety/reload")
+def api_sonar_safety_reload():
+    try:
+        with _cmd_lock:
+            _reload_pullover_cfg()
+        safety = dict(_snapshot().get("sonar_safety") or SONAR_SAFETY_DEFAULTS)
+        _push_log(
+            "OK,SONAR,SAFETY,"
+            f"{safety['blind_ms']},{safety['hold_ms']},{safety['spike_cm']},"
+            f"{safety['slow_cm']},{safety['slow_pct']},{safety['ping_gap_ms']}"
         )
         return jsonify(_snapshot())
     except Exception as exc:

@@ -97,6 +97,8 @@ Turn / hazard lamps: dashboard **Indicators** tab (`INDICATOR,…` UART). Detect
 
 Timed pull: Detection **Timed pull** / **Timed pull** tab — open-loop LEFT/RIGHT (`TIMEDPULL,…`). Optional sonar interrupt (default on). Settings persist in `data/dashboard_settings.json` with the rest of the dashboard.
 
+Sonar fail-closed: firmware filters HC-SR04 (median of 3, spike reject, hold last good). If front stays blind past `BLIND_MS` during pull-over, STOP with `ERR,PULLOVER,BLIND`. Timed pull with interrupt on uses the same filter; any blind sensor yields `ERR,TIMEDPULL,BLIND`. Default front stop is **40 cm**. Tune safety knobs on the Sonar / Pullover / Timed pull cards.
+
 ```bash
 source ~/arrow-env/bin/activate
 pip install pyserial   # once

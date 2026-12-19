@@ -32,11 +32,17 @@
 //   PULLOVER,CFG?
 //   PULLOVER,SET,SIDE,10
 //   PULLOVER,SET,BAND,2
-//   PULLOVER,SET,FRONT,25
+//   PULLOVER,SET,FRONT,40
 //   PULLOVER,SET,CREEP,12
 //   PULLOVER,SET,STEER,28
 //   PULLOVER,SET,STABLE,400
 //   PULLOVER,SET,TIMEOUT,15000
+//   PULLOVER,SET,BLIND_MS,200
+//   PULLOVER,SET,HOLD_MS,120
+//   PULLOVER,SET,SPIKE_CM,40
+//   PULLOVER,SET,SLOW_CM,20
+//   PULLOVER,SET,SLOW_PCT,50
+//   PULLOVER,SET,PING_GAP_MS,60
 //   GRADSTOP                 // ramp throttle to neutral, then latched STOP
 //   GRADSTOP,ABORT
 //   GRADSTOP,CFG?
@@ -135,15 +141,21 @@ const uint32_t OVERRIDE_NEUTRAL_HOLD_MS = 500;
 // Defaults match last tuned bench CFG (Flask / PULLOVER,CFG?).
 int pulloverSideTargetCm = 10;
 int pulloverSideBandCm = 2;              // accept target±band cm
-int pulloverFrontStopCm = 25;
+int pulloverFrontStopCm = 40;
 int pulloverCreepCap = 10;               // % of forward PWM span
 int pulloverSteerMax = 28;               // % steer toward wall
 uint32_t pulloverTimeoutMs = 15000;
 uint32_t pulloverStableMs = 400;
+int sonarBlindMs = 200;                  // no valid reading → STOP
+int sonarHoldMs = 120;                   // keep last good after a miss
+int sonarSpikeCm = 40;                   // reject single jump
+int sonarSlowCm = 20;                    // slow zone beyond front stop
+int sonarSlowPct = 50;                   // creep % of normal in slow zone
+uint32_t sonarPingGapMs = 60;            // stagger sensors
 const uint32_t PULLOVER_RANGE_TX_MS = 200;
 const uint32_t SONAR_TIMEOUT_US = 25000;  // ~4 m
-const uint32_t SONAR_GAP_MS = 60;         // stagger sensors
-// Must be > (enabled_count * SONAR_GAP_MS) or a channel goes stale → -1.
+const uint8_t SONAR_FILTER_N = 3;
+// Must be > (enabled_count * ping gap) or a channel goes stale → -1.
 const uint32_t SONAR_STALE_MS = 450;
 
 // Gradual stop (wrong-way emergency): ramp throttle → neutral, then latch STOP.
@@ -164,6 +176,7 @@ int timedPullInterruptCm = 10;
 int timedPullSide = 0;  // -1 left, +1 right
 uint8_t timedPullPhase = 0;  // 0 creep, 1 turn, 2 straighten, 3 done
 uint32_t timedPullPhaseStartMs = 0;
+uint32_t timedPullStartMs = 0;
 
 // Serial receive buffer
 const size_t COMMAND_BUFFER_SIZE = 64;
@@ -317,14 +330,25 @@ struct SonarSensor {
   volatile uint32_t echoUs;
   volatile uint32_t lastEchoMs;
   volatile bool waitingFall;
-  int distanceCm;   // -1 = invalid / timeout
+  int distanceCm;   // filtered/held median; -1 = blind
   bool enabled;
+  int hist[3];
+  uint8_t histN;
+  uint8_t histI;
+  int lastAcceptedCm;
+  int filteredMedianCm;
+  int filteredMinCm;
+  uint32_t lastValidMs;
+  bool hasAccepted;
 };
 
 SonarSensor sonars[SONAR_COUNT] = {
-  {SONAR_FRONT_TRIG, SONAR_FRONT_ECHO, 0, 0, 0, false, -1, false},
-  {SONAR_LEFT_TRIG,  SONAR_LEFT_ECHO,  0, 0, 0, false, -1, false},
-  {SONAR_RIGHT_TRIG, SONAR_RIGHT_ECHO, 0, 0, 0, false, -1, false}
+  {SONAR_FRONT_TRIG, SONAR_FRONT_ECHO, 0, 0, 0, false, -1, false,
+   {0, 0, 0}, 0, 0, -1, -1, -1, 0, false},
+  {SONAR_LEFT_TRIG,  SONAR_LEFT_ECHO,  0, 0, 0, false, -1, false,
+   {0, 0, 0}, 0, 0, -1, -1, -1, 0, false},
+  {SONAR_RIGHT_TRIG, SONAR_RIGHT_ECHO, 0, 0, 0, false, -1, false,
+   {0, 0, 0}, 0, 0, -1, -1, -1, 0, false}
 };
 
 PulloverSide pulloverSide = PULL_NONE;
@@ -336,7 +360,7 @@ uint32_t sonarLastTriggerMs = 0;
 bool sonarTriggerArmed = false;
 uint32_t sonarDiagUntilMs = 0;  // non-zero: timed SONAR? bench mode
 bool sonarDiagContinuous = false;  // SONAR,ON until SONAR,OFF
-uint8_t sonarPingPhase = 0;     // prefer FRONT every other ping
+uint8_t sonarPingPhase = 0;     // FRONT twice, then side once
 
 void sonarFrontISR() {
   uint32_t now = micros();
@@ -374,16 +398,109 @@ void sonarRightISR() {
   }
 }
 
+void sonarResetFilter(int idx) {
+  SonarSensor &s = sonars[idx];
+  s.histN = 0;
+  s.histI = 0;
+  s.lastAcceptedCm = -1;
+  s.filteredMedianCm = -1;
+  s.filteredMinCm = -1;
+  s.lastValidMs = 0;
+  s.hasAccepted = false;
+  s.distanceCm = -1;
+}
+
+int sonarMedianHist(int idx) {
+  SonarSensor &s = sonars[idx];
+  if (s.histN == 0) {
+    return -1;
+  }
+  if (s.histN == 1) {
+    return s.hist[0];
+  }
+  if (s.histN == 2) {
+    return (s.hist[0] < s.hist[1]) ? s.hist[0] : s.hist[1];
+  }
+  int a = s.hist[0];
+  int b = s.hist[1];
+  int c = s.hist[2];
+  if (a > b) { int t = a; a = b; b = t; }
+  if (b > c) { int t = b; b = c; c = t; }
+  if (a > b) { int t = a; a = b; b = t; }
+  return b;
+}
+
+int sonarMinHist(int idx) {
+  SonarSensor &s = sonars[idx];
+  if (s.histN == 0) {
+    return -1;
+  }
+  int m = s.hist[0];
+  for (uint8_t i = 1; i < s.histN; i++) {
+    if (s.hist[i] < m) {
+      m = s.hist[i];
+    }
+  }
+  return m;
+}
+
+void sonarAcceptSample(int idx, int rawCm, uint32_t nowMs) {
+  SonarSensor &s = sonars[idx];
+  if (s.hasAccepted && abs(rawCm - s.lastAcceptedCm) > sonarSpikeCm) {
+    return;
+  }
+  s.hist[s.histI] = rawCm;
+  s.histI = (uint8_t)((s.histI + 1) % SONAR_FILTER_N);
+  if (s.histN < SONAR_FILTER_N) {
+    s.histN++;
+  }
+  s.lastAcceptedCm = rawCm;
+  s.hasAccepted = true;
+  s.lastValidMs = nowMs;
+  s.filteredMedianCm = sonarMedianHist(idx);
+  s.filteredMinCm = sonarMinHist(idx);
+}
+
+bool sonarChannelHeld(int idx, uint32_t nowMs) {
+  SonarSensor &s = sonars[idx];
+  if (!s.enabled || s.lastValidMs == 0) {
+    return false;
+  }
+  return (uint32_t)(nowMs - s.lastValidMs) <= (uint32_t)sonarHoldMs;
+}
+
+bool sonarChannelBlindTooLong(int idx, uint32_t nowMs, uint32_t startMs) {
+  if (idx < 0 || idx >= SONAR_COUNT || !sonars[idx].enabled) {
+    return false;
+  }
+  uint32_t last = sonars[idx].lastValidMs;
+  if (last == 0) {
+    return (uint32_t)(nowMs - startMs) >= (uint32_t)sonarBlindMs;
+  }
+  return (uint32_t)(nowMs - last) >= (uint32_t)sonarBlindMs;
+}
+
+int sonarChannelMinCm(int idx, uint32_t nowMs) {
+  if (idx < 0 || idx >= SONAR_COUNT) {
+    return -1;
+  }
+  if (!sonarChannelHeld(idx, nowMs)) {
+    return -1;
+  }
+  return sonars[idx].filteredMinCm;
+}
+
 void sonarDisableAll() {
   for (int i = 0; i < SONAR_COUNT; i++) {
     sonars[i].enabled = false;
-    sonars[i].distanceCm = -1;
     sonars[i].waitingFall = false;
+    sonarResetFilter(i);
     digitalWrite(sonars[i].trigPin, LOW);
   }
   sonarTriggerArmed = false;
   sonarDiagContinuous = false;
   sonarDiagUntilMs = 0;
+  sonarPingPhase = 0;
 }
 
 void sonarEnableForPullover(int side) {
@@ -422,15 +539,20 @@ void updateSonarDistances() {
     echo = sonars[i].echoUs;
     lastMs = sonars[i].lastEchoMs;
     interrupts();
-    if (lastMs == 0 || (uint32_t)(nowMs - lastMs) > SONAR_STALE_MS) {
-      sonars[i].distanceCm = -1;
-      continue;
+
+    int rawCm = -1;
+    if (lastMs != 0 && (uint32_t)(nowMs - lastMs) <= SONAR_STALE_MS &&
+        echo >= 100 && echo <= SONAR_TIMEOUT_US) {
+      rawCm = (int)(echo / 58UL);
     }
-    // distance cm ≈ echo_us / 58
-    if (echo < 100 || echo > SONAR_TIMEOUT_US) {
-      sonars[i].distanceCm = -1;
+    if (rawCm > 0 && lastMs != 0 && lastMs != sonars[i].lastValidMs) {
+      sonarAcceptSample(i, rawCm, lastMs);
+    }
+
+    if (sonarChannelHeld(i, nowMs) && sonars[i].filteredMedianCm > 0) {
+      sonars[i].distanceCm = sonars[i].filteredMedianCm;
     } else {
-      sonars[i].distanceCm = (int)(echo / 58UL);
+      sonars[i].distanceCm = -1;
     }
   }
 }
@@ -451,19 +573,19 @@ void serviceSonar() {
   updateSonarDistances();
 
   uint32_t nowMs = millis();
-  if ((uint32_t)(nowMs - sonarLastTriggerMs) < SONAR_GAP_MS) {
+  if ((uint32_t)(nowMs - sonarLastTriggerMs) < sonarPingGapMs) {
     return;
   }
 
   // Diag: fair round-robin so RIGHT is not starved.
-  // Pullover: still prefer FRONT every other ping for collision stop.
+  // Manoeuvre: ping FRONT twice, then a side once.
   uint8_t pick = 255;
   const bool preferFront =
-      (!sonarDiagContinuous && sonarDiagUntilMs == 0) &&
+      (mode == MODE_PULLOVER || mode == MODE_TIMEDPULL) &&
       sonars[SONAR_FRONT].enabled &&
       (sonars[SONAR_LEFT].enabled || sonars[SONAR_RIGHT].enabled);
 
-  if (preferFront && ((sonarPingPhase++ & 1) == 0)) {
+  if (preferFront && ((sonarPingPhase++ % 3) != 2)) {
     pick = SONAR_FRONT;
   } else {
     for (int n = 0; n < SONAR_COUNT; n++) {
@@ -508,6 +630,10 @@ int sonarFrontCm() {
   return sonars[SONAR_FRONT].distanceCm;
 }
 
+int sonarFrontMinCm() {
+  return sonarChannelMinCm(SONAR_FRONT, millis());
+}
+
 int sonarSideCm() {
   if (pulloverSide == PULL_LEFT) {
     return sonars[SONAR_LEFT].distanceCm;
@@ -530,11 +656,12 @@ void sendRangeTelemetry() {
   Serial1.println(sonarSideCm());
 }
 
-int pulloverCreepThrottlePulse() {
+int pulloverCreepThrottlePulse(int cap) {
+  cap = constrain(cap, 0, 40);
   int forwardOutput =
-      RC_NEUTRAL + (RC_MAX - RC_NEUTRAL) * pulloverCreepCap / 100;
+      RC_NEUTRAL + (RC_MAX - RC_NEUTRAL) * cap / 100;
   if (REVERSE_THROTTLE) {
-    return RC_NEUTRAL - (RC_NEUTRAL - RC_MIN) * pulloverCreepCap / 100;
+    return RC_NEUTRAL - (RC_NEUTRAL - RC_MIN) * cap / 100;
   }
   return forwardOutput;
 }
@@ -575,6 +702,12 @@ void pulloverFrontFault() {
   cancelPullover();
   emergencyStop();
   Serial1.println("ERR,PULLOVER,FRONT");
+}
+
+void pulloverBlindFault() {
+  cancelPullover();
+  emergencyStop();
+  Serial1.println("ERR,PULLOVER,BLIND");
 }
 
 void pulloverAbortByPi() {
@@ -647,17 +780,30 @@ void updatePullover() {
 
   sendRangeTelemetry();
 
-  int front = sonarFrontCm();
+  int frontMin = sonarFrontMinCm();
+  int frontPub = sonarFrontCm();
   int side = sonarSideCm();
 
-  if (front > 0 && front < pulloverFrontStopCm) {
+  if (frontMin > 0 && frontMin < pulloverFrontStopCm) {
     pulloverFrontFault();
+    return;
+  }
+
+  if (sonarChannelBlindTooLong(SONAR_FRONT, nowMs, pulloverStartMs)) {
+    pulloverBlindFault();
     return;
   }
 
   // Wait until we have at least one side reading before creeping hard
   int steerPulse = pulloverSteerTowardWall();
-  int thrPulse = pulloverCreepThrottlePulse();
+  int thrPulse = RC_NEUTRAL;
+  if (frontPub > 0) {
+    int cap = pulloverCreepCap;
+    if (frontMin > 0 && frontMin < (pulloverFrontStopCm + sonarSlowCm)) {
+      cap = (pulloverCreepCap * sonarSlowPct) / 100;
+    }
+    thrPulse = pulloverCreepThrottlePulse(cap);
+  }
 
   bool inBand = (side > 0) &&
       (abs(side - pulloverSideTargetCm) <= pulloverSideBandCm);
@@ -794,6 +940,7 @@ void cancelTimedPull() {
   timedPullSide = 0;
   timedPullPhase = 0;
   timedPullPhaseStartMs = 0;
+  timedPullStartMs = 0;
   sonarDisableAll();
 }
 
@@ -809,6 +956,12 @@ void timedPullSonarFault() {
   Serial1.println("ERR,TIMEDPULL,SONAR");
 }
 
+void timedPullBlindFault() {
+  cancelTimedPull();
+  emergencyStop();
+  Serial1.println("ERR,TIMEDPULL,BLIND");
+}
+
 void timedPullAbortByPi() {
   cancelTimedPull();
   mode = MODE_MANUAL;
@@ -822,12 +975,24 @@ bool timedPullSonarTooClose() {
   if (!timedPullSonarInterrupt) {
     return false;
   }
-  int f = sonars[SONAR_FRONT].distanceCm;
-  int l = sonars[SONAR_LEFT].distanceCm;
-  int r = sonars[SONAR_RIGHT].distanceCm;
+  uint32_t nowMs = millis();
+  int f = sonarChannelMinCm(SONAR_FRONT, nowMs);
+  int l = sonarChannelMinCm(SONAR_LEFT, nowMs);
+  int r = sonarChannelMinCm(SONAR_RIGHT, nowMs);
   if (f > 0 && f < timedPullInterruptCm) return true;
   if (l > 0 && l < timedPullInterruptCm) return true;
   if (r > 0 && r < timedPullInterruptCm) return true;
+  return false;
+}
+
+bool timedPullSonarBlind() {
+  if (!timedPullSonarInterrupt) {
+    return false;
+  }
+  uint32_t nowMs = millis();
+  if (sonarChannelBlindTooLong(SONAR_FRONT, nowMs, timedPullStartMs)) return true;
+  if (sonarChannelBlindTooLong(SONAR_LEFT, nowMs, timedPullStartMs)) return true;
+  if (sonarChannelBlindTooLong(SONAR_RIGHT, nowMs, timedPullStartMs)) return true;
   return false;
 }
 
@@ -851,6 +1016,7 @@ bool startTimedPull(int sideSign) {
   timedPullSide = (sideSign < 0) ? -1 : 1;
   timedPullPhase = 0;
   timedPullPhaseStartMs = millis();
+  timedPullStartMs = timedPullPhaseStartMs;
   lastPiHeartbeatMs = millis();
   mode = MODE_TIMEDPULL;
   armed = true;
@@ -887,6 +1053,11 @@ void updateTimedPull() {
 
   if (timedPullSonarTooClose()) {
     timedPullSonarFault();
+    return;
+  }
+
+  if (timedPullSonarBlind()) {
+    timedPullBlindFault();
     return;
   }
 
@@ -1702,7 +1873,19 @@ void handleCommand(char* line) {
     Serial1.print(',');
     Serial1.print(pulloverStableMs);
     Serial1.print(',');
-    Serial1.println(pulloverTimeoutMs);
+    Serial1.print(pulloverTimeoutMs);
+    Serial1.print(',');
+    Serial1.print(sonarBlindMs);
+    Serial1.print(',');
+    Serial1.print(sonarHoldMs);
+    Serial1.print(',');
+    Serial1.print(sonarSpikeCm);
+    Serial1.print(',');
+    Serial1.print(sonarSlowCm);
+    Serial1.print(',');
+    Serial1.print(sonarSlowPct);
+    Serial1.print(',');
+    Serial1.println(sonarPingGapMs);
     return;
   }
 
@@ -1766,6 +1949,42 @@ void handleCommand(char* line) {
         return;
       }
       pulloverTimeoutMs = (uint32_t)value;
+    } else if (strcmp(keyText, "BLIND_MS") == 0) {
+      if (value < 50 || value > 1000) {
+        Serial1.println("ERR,PULLOVER,SET_RANGE");
+        return;
+      }
+      sonarBlindMs = (int)value;
+    } else if (strcmp(keyText, "HOLD_MS") == 0) {
+      if (value < 0 || value > 400) {
+        Serial1.println("ERR,PULLOVER,SET_RANGE");
+        return;
+      }
+      sonarHoldMs = (int)value;
+    } else if (strcmp(keyText, "SPIKE_CM") == 0) {
+      if (value < 10 || value > 100) {
+        Serial1.println("ERR,PULLOVER,SET_RANGE");
+        return;
+      }
+      sonarSpikeCm = (int)value;
+    } else if (strcmp(keyText, "SLOW_CM") == 0) {
+      if (value < 0 || value > 50) {
+        Serial1.println("ERR,PULLOVER,SET_RANGE");
+        return;
+      }
+      sonarSlowCm = (int)value;
+    } else if (strcmp(keyText, "SLOW_PCT") == 0) {
+      if (value < 10 || value > 100) {
+        Serial1.println("ERR,PULLOVER,SET_RANGE");
+        return;
+      }
+      sonarSlowPct = (int)value;
+    } else if (strcmp(keyText, "PING_GAP_MS") == 0) {
+      if (value < 40 || value > 120) {
+        Serial1.println("ERR,PULLOVER,SET_RANGE");
+        return;
+      }
+      sonarPingGapMs = (uint32_t)value;
     } else {
       Serial1.println("ERR,PULLOVER,SET_KEY");
       return;
@@ -2511,7 +2730,8 @@ void setup() {
   Serial.println("Initial caps: F20% / R20%");
   Serial.println("AUTO/OVERRIDE/PULLOVER heartbeat timeout: 250 ms");
   Serial.println("Override: F15% R10%, steer +/-50, max 1500ms");
-  Serial.println("Pullover defaults: side 10cm band 2 front 25 creep 10");
+  Serial.println("Pullover defaults: side 10cm band 2 front 40 creep 10");
+  Serial.println("Sonar safety: blind 200 hold 120 spike 40 slow 20/50 ping 60");
   Serial.println("PULLOVER,CFG? | PULLOVER,SET,<KEY>,<val>");
   Serial.println("INDICATOR,LEFT|RIGHT|HAZARD|OFF | INDICATOR,CFG?");
   Serial.println("Waiting for receiver and neutral...");

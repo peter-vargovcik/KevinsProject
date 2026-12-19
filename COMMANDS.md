@@ -5,6 +5,7 @@ Host: `pi@kevin-car.local` (mDNS, preferred) · home fallback `pi@192.168.1.152`
 Student guides (diagrams + dashboard + connection):
 - [docs/Student_Project_Guide.pdf](docs/Student_Project_Guide.pdf) — `python scripts/generate_student_guide_pdf.py`
 - [docs/Student_Project_Guide.docx](docs/Student_Project_Guide.docx) — `python scripts/generate_student_guide_docx.py`
+- [docs/Knowledge_Transfer.pdf](docs/Knowledge_Transfer.pdf) — `python scripts/generate_knowledge_transfer_pdf.py`
 
 ### Boot Wi‑Fi chooser
 

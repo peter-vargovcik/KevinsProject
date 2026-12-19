@@ -99,6 +99,8 @@ Timed pull: Detection **Timed pull** / **Timed pull** tab — open-loop LEFT/RIG
 
 Sonar fail-closed: firmware filters HC-SR04 (median of 3, spike reject, hold last good). If front stays blind past `BLIND_MS` during pull-over, STOP with `ERR,PULLOVER,BLIND`. Timed pull with interrupt on uses the same filter; any blind sensor yields `ERR,TIMEDPULL,BLIND`. Default front stop is **40 cm**. Tune safety knobs on the Sonar / Pullover / Timed pull cards.
 
+Plots: dashboard **Plots** tab records existing live readings every 200 ms (about 5 minutes). Invalid sonar is a gap. Turn sonar ON from that tab to start distance traces. Smoke: `bash scripts/pi/smoke_plots.sh`.
+
 ```bash
 source ~/arrow-env/bin/activate
 pip install pyserial   # once

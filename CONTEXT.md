@@ -56,6 +56,7 @@ Settings: `data/dashboard_settings.json` on Pi (example in repo); load at `sonar
 
 - [x] HC-SR04 fail-closed filter + blind watchdog; default front stop 40 cm
 - [x] Dashboard cards: description, slider, number box; sonar-safety knobs on Sonar / Pullover / Timed pull
+- [x] Plots tab: configurable live traces for monitoring, debugging, and health check
 
 ## Status 2026-12-18
 
@@ -64,7 +65,7 @@ Settings: `data/dashboard_settings.json` on Pi (example in repo); load at `sonar
 - [x] TIMEDPULL + optional sonar interrupt; Detection third emergency mode
 - [x] Indicators GP6/GP7 + Indicators tab + emergency indicator policy
 - [x] Global `dashboard_settings.json` for detection / pullover / timed_pull / gradual_stop / indicator / drive
-- [x] Flask tabs: sonar, pullover, timed pull, grad stop, detection, indicators, train, drive, log
+- [x] Flask tabs: sonar, plots, pullover, timed pull, grad stop, detection, indicators, train, drive, log
 - [x] Hostname `kevin-car.local`; Galaxy hotspot DHCP
 - [ ] End-to-end front-collision pullover with reliable reflections
 - [ ] Physical LED harness verify (GP6/GP7 + 220 Ω per lamp)

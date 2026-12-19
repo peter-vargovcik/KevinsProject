@@ -271,6 +271,7 @@ python src/test_pullover.py left
 Browser: `http://kevin-car.local:8088/` (home fallback `http://192.168.1.152:8088/`)
 
 - Live STATUS + sonar gauges (`SONAR,ON` / `OFF`)
+- **Plots** tab — live traces of sonar, drive, status, detection, and indicators. Presets: Monitoring / Debugging / Health check. Window 10 s–5 min, overlay or split, pause / clear / CSV. View settings persist in dashboard JSON (`/api/plots/history`, `/api/plots/cfg`).
 - Pull-over LEFT / RIGHT / ABORT
 - Pullover params (SIDE/BAND/FRONT/CREEP/STEER/STABLE/TIMEOUT) via `PULLOVER,SET` / `CFG?`
 - Sonar safety (shared): `BLIND_MS` 200, `HOLD_MS` 120, `SPIKE_CM` 40, `SLOW_CM` 20, `SLOW_PCT` 50, `PING_GAP_MS` 60. Front stop default **40 cm**. Missing echoes fail closed (`ERR,PULLOVER,BLIND` / `ERR,TIMEDPULL,BLIND`)

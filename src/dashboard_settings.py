@@ -79,6 +79,21 @@ DEFAULTS: dict[str, Any] = {
         "reverse_cap": 25,
         "joystick_ms": 280,
     },
+    "plots": {
+        "preset": "monitoring",
+        "window_s": 30,
+        "layout": "overlay",
+        "y_mode": "auto",
+        "y_min": 0,
+        "y_max": 100,
+        "series": [
+            "front",
+            "left",
+            "right",
+            "thr_out",
+            "rc_ok",
+        ],
+    },
 }
 
 _lock = threading.Lock()

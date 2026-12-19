@@ -11,6 +11,7 @@ Features:
   - Armed TFLite detection → consecutive wrong → auto-pullover
   - Armed-only MJPEG preview
   - Train tab: CSI burst capture → Teachable Machine → model zip deploy
+  - Plots tab: live traces of sonar, drive, status, detection, indicators
 
   http://<pi-ip>:8088/
 """
@@ -26,6 +27,7 @@ import sys
 import threading
 import time
 from collections import deque
+from copy import deepcopy
 from typing import Any, Deque, Optional
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -183,6 +185,80 @@ SONAR_SAFETY_CLAMP = {
     "ping_gap_ms": (40, 120),
 }
 
+PLOT_SAMPLE_MS = 200
+PLOT_BUFFER_S = 300
+PLOT_MAX_SAMPLES = int(PLOT_BUFFER_S * 1000 / PLOT_SAMPLE_MS) + 5
+PLOT_SERIES = (
+    "front",
+    "left",
+    "right",
+    "steer_in",
+    "steer_out",
+    "thr_in",
+    "thr_out",
+    "forward_cap",
+    "reverse_cap",
+    "drive_active",
+    "pi_control",
+    "armed",
+    "rc_ok",
+    "uart_ready",
+    "sonar_active",
+    "detection_armed",
+    "pred_conf",
+    "pred_status",
+    "wrong_streak",
+    "cooldown_remaining_ms",
+    "indicator_mode",
+    "mode",
+)
+PLOT_PRESETS = {
+    "monitoring": ["front", "left", "right", "thr_out", "rc_ok"],
+    "debugging": [
+        "front",
+        "left",
+        "right",
+        "steer_in",
+        "steer_out",
+        "thr_in",
+        "thr_out",
+        "mode",
+        "drive_active",
+    ],
+    "health": [
+        "front",
+        "left",
+        "right",
+        "uart_ready",
+        "rc_ok",
+        "pred_conf",
+        "wrong_streak",
+    ],
+}
+PLOT_DEFAULTS: dict[str, Any] = deepcopy(
+    DASHBOARD_DEFAULTS.get("plots")
+    or {
+        "preset": "monitoring",
+        "window_s": 30,
+        "layout": "overlay",
+        "y_mode": "auto",
+        "y_min": 0,
+        "y_max": 100,
+        "series": list(PLOT_PRESETS["monitoring"]),
+    }
+)
+MODE_CODES = {
+    "MANUAL": 0,
+    "AUTO": 1,
+    "STOPPED": 2,
+    "OVERRIDE": 3,
+    "PULLOVER": 4,
+    "GRADSTOP": 5,
+    "TIMEDPULL": 6,
+}
+INDICATOR_CODES = {"OFF": 0, "LEFT": 1, "RIGHT": 2, "HAZARD": 3}
+PRED_STATUS_CODES = {"correct": 1, "wrong": -1, "none": 0}
+
 _lock = threading.Lock()
 _state: dict[str, Any] = {
     "front": -1,
@@ -213,6 +289,7 @@ _state: dict[str, Any] = {
     "uart_ready": False,
     "last_event": "",
     "log": [],
+    "plots": deepcopy(PLOT_DEFAULTS),
 }
 _joystick_ms = DEFAULT_JOYSTICK_MS
 _log: Deque[str] = deque(maxlen=LOG_MAX)
@@ -223,6 +300,10 @@ _pi_control = False
 _hb_started = False
 _status_thread: Optional[threading.Thread] = None
 _status_stop = threading.Event()
+_plot_thread: Optional[threading.Thread] = None
+_plot_stop = threading.Event()
+_plot_lock = threading.Lock()
+_plot_buf: Deque[dict[str, Any]] = deque(maxlen=PLOT_MAX_SAMPLES)
 _uart_fail_streak = 0
 _leds = get_leds()
 _detection: Optional[DetectionWorker] = None
@@ -566,6 +647,7 @@ def _snapshot() -> dict[str, Any]:
         snap["timed_pull"] = dict(_state.get("timed_pull") or TIMED_PULL_DEFAULTS)
         snap["gradual_stop"] = dict(_state.get("gradual_stop") or GRADUAL_STOP_DEFAULTS)
         snap["indicator"] = dict(_state.get("indicator") or INDICATOR_DEFAULTS)
+        snap["plots"] = deepcopy(_state.get("plots") or PLOT_DEFAULTS)
         snap["log"] = list(_log)
     snap.update(_get_detection().snapshot())
     snap.update(_get_train().snapshot())
@@ -617,6 +699,7 @@ def _persist_dashboard_settings() -> None:
                 "reverse_cap": int(_state.get("reverse_cap", DEFAULT_CAP)),
                 "joystick_ms": int(_joystick_ms),
             },
+            "plots": deepcopy(_state.get("plots") or PLOT_DEFAULTS),
         }
     try:
         save_settings(payload)
@@ -654,6 +737,10 @@ def _apply_saved_settings_to_memory(cfg: dict[str, Any]) -> None:
         if "joystick_ms" in drive:
             _joystick_ms = int(drive["joystick_ms"])
             _state["joystick_ms"] = _joystick_ms
+        if cfg.get("plots"):
+            plots = dict(PLOT_DEFAULTS)
+            plots.update(cfg["plots"])
+            _state["plots"] = _normalize_plots_cfg(plots)
     # Keep detection gradual_stop_ms aligned with gradual_stop section
     gs = (cfg.get("gradual_stop") or {}).get("duration_ms")
     if gs is not None:
@@ -765,6 +852,121 @@ def _start_status_poller() -> None:
     _status_thread.start()
 
 
+def _normalize_plots_cfg(data: dict[str, Any]) -> dict[str, Any]:
+    out = deepcopy(PLOT_DEFAULTS)
+    out.update(data or {})
+    preset = str(out.get("preset") or "monitoring").strip().lower()
+    if preset not in PLOT_PRESETS and preset != "custom":
+        preset = "monitoring"
+    try:
+        window_s = int(out.get("window_s", 30))
+    except (TypeError, ValueError):
+        window_s = 30
+    if window_s not in (10, 30, 60, 300):
+        window_s = 30
+    out["window_s"] = window_s
+    layout = str(out.get("layout") or "overlay").strip().lower()
+    out["layout"] = layout if layout in ("overlay", "split") else "overlay"
+    y_mode = str(out.get("y_mode") or "auto").strip().lower()
+    out["y_mode"] = y_mode if y_mode in ("auto", "manual") else "auto"
+    try:
+        out["y_min"] = float(out.get("y_min", 0))
+        out["y_max"] = float(out.get("y_max", 100))
+    except (TypeError, ValueError):
+        out["y_min"] = 0.0
+        out["y_max"] = 100.0
+    if out["y_max"] <= out["y_min"]:
+        out["y_min"] = 0.0
+        out["y_max"] = 100.0
+    series_in = out.get("series") or []
+    if isinstance(series_in, str):
+        series_in = [s.strip() for s in series_in.split(",") if s.strip()]
+    series = [s for s in series_in if s in PLOT_SERIES]
+    if not series:
+        series = list(PLOT_PRESETS.get(preset, PLOT_PRESETS["monitoring"]))
+    out["series"] = series
+    matched = next(
+        (name for name, keys in PLOT_PRESETS.items() if list(keys) == series),
+        None,
+    )
+    out["preset"] = matched or "custom"
+    return out
+
+
+def _sonar_or_gap(val: Any) -> Optional[float]:
+    try:
+        n = float(val)
+    except (TypeError, ValueError):
+        return None
+    if n < 0:
+        return None
+    return n
+
+
+def _num_or_none(val: Any) -> Optional[float]:
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return None
+
+
+def _plot_sample_from_snap(snap: dict[str, Any]) -> dict[str, Any]:
+    ind = snap.get("indicator") or {}
+    mode = str(snap.get("mode") or "?").upper()
+    pred = str(snap.get("pred_status") or "none").lower()
+    return {
+        "t_ms": int(time.time() * 1000),
+        "front": _sonar_or_gap(snap.get("front")),
+        "left": _sonar_or_gap(snap.get("left")),
+        "right": _sonar_or_gap(snap.get("right")),
+        "steer_in": _num_or_none(snap.get("steer_in")),
+        "steer_out": _num_or_none(snap.get("steer_out")),
+        "thr_in": _num_or_none(snap.get("thr_in")),
+        "thr_out": _num_or_none(snap.get("thr_out")),
+        "forward_cap": _num_or_none(snap.get("forward_cap")),
+        "reverse_cap": _num_or_none(snap.get("reverse_cap")),
+        "drive_active": 1 if snap.get("drive_active") else 0,
+        "pi_control": 1 if snap.get("pi_control") else 0,
+        "armed": 1 if snap.get("armed") else 0,
+        "rc_ok": 1 if snap.get("rc_ok") else 0,
+        "uart_ready": 1 if snap.get("uart_ready") else 0,
+        "sonar_active": 1 if snap.get("sonar_active") else 0,
+        "detection_armed": 1 if snap.get("detection_armed") else 0,
+        "pred_conf": float(snap.get("pred_conf") or 0.0),
+        "pred_status": PRED_STATUS_CODES.get(pred, 0),
+        "wrong_streak": int(snap.get("wrong_streak") or 0),
+        "cooldown_remaining_ms": int(snap.get("cooldown_remaining_ms") or 0),
+        "indicator_mode": INDICATOR_CODES.get(str(ind.get("mode") or "OFF").upper(), 0),
+        "mode": MODE_CODES.get(mode, -1),
+    }
+
+
+def _plot_loop() -> None:
+    while not _plot_stop.is_set():
+        try:
+            sample = _plot_sample_from_snap(_snapshot())
+            with _plot_lock:
+                _plot_buf.append(sample)
+        except Exception:
+            pass
+        _plot_stop.wait(PLOT_SAMPLE_MS / 1000.0)
+
+
+def _start_plot_sampler() -> None:
+    global _plot_thread
+    if _plot_thread and _plot_thread.is_alive():
+        return
+    _plot_stop.clear()
+    _plot_thread = threading.Thread(target=_plot_loop, name="plot-sample", daemon=True)
+    _plot_thread.start()
+
+
+def _plot_history(seconds: float) -> list[dict[str, Any]]:
+    cutoff = int(time.time() * 1000) - int(max(1.0, seconds) * 1000)
+    with _plot_lock:
+        return [dict(s) for s in _plot_buf if int(s.get("t_ms") or 0) >= cutoff]
+
+
 PAGE = r"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -862,6 +1064,75 @@ PAGE = r"""<!DOCTYPE html>
   }
   .tab-panel { display: none; }
   .tab-panel.active { display: block; }
+  .plot-health {
+    display: flex; flex-wrap: wrap; gap: .45rem;
+    margin: 0 0 .75rem;
+  }
+  .plot-health .stat {
+    border: 1px solid var(--line);
+    background: #12171c;
+    padding: .35rem .6rem;
+    font-family: "IBM Plex Mono", ui-monospace, monospace;
+    font-size: .78rem;
+  }
+  .plot-health .stat .k { color: var(--muted); margin-right: .4rem; }
+  .plot-health .stat.ok .v { color: var(--ok); }
+  .plot-health .stat.bad .v { color: var(--bad); }
+  .plot-series-groups {
+    display: grid; gap: .65rem;
+    grid-template-columns: 1fr;
+    margin: .55rem 0 .85rem;
+  }
+  @media (min-width: 720px) {
+    .plot-series-groups { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+  @media (min-width: 1100px) {
+    .plot-series-groups { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  }
+  .plot-group {
+    border: 1px solid var(--line);
+    background: var(--panel);
+    padding: .6rem .75rem .7rem;
+  }
+  .plot-group h3 {
+    margin: 0 0 .4rem;
+    font-size: .78rem;
+    letter-spacing: .08em;
+    text-transform: uppercase;
+    color: var(--accent);
+  }
+  .plot-group label {
+    display: inline-flex; align-items: center; gap: .35rem;
+    margin: .12rem .7rem .12rem 0;
+    font-size: .82rem; color: var(--ink);
+  }
+  .plot-charts { display: flex; flex-direction: column; gap: .75rem; width: 100%; }
+  .plot-chart {
+    width: 100%;
+    background: #0e1317;
+    border: 1px solid var(--line);
+    padding: .45rem .5rem .55rem;
+  }
+  .plot-chart h3 {
+    margin: 0 0 .3rem;
+    font-size: .82rem;
+    color: var(--muted);
+    font-weight: 600;
+  }
+  .plot-chart canvas {
+    display: block; width: 100%; height: 220px;
+    background: #0a0e12;
+  }
+  .plot-legend {
+    display: flex; flex-wrap: wrap; gap: .3rem .85rem;
+    margin-top: .35rem;
+    font-family: "IBM Plex Mono", ui-monospace, monospace;
+    font-size: .75rem; color: var(--muted);
+  }
+  .plot-legend .swatch {
+    display: inline-block; width: .7rem; height: .7rem;
+    margin-right: .3rem; vertical-align: -1px;
+  }
   .train-grid {
     display: grid;
     gap: 1rem;
@@ -1137,6 +1408,7 @@ PAGE = r"""<!DOCTYPE html>
 
   <nav class="tabs" id="tabBar" role="tablist">
     <button type="button" class="tab active" data-tab="sonar">Sonar</button>
+    <button type="button" class="tab" data-tab="plots">Plots</button>
     <button type="button" class="tab" data-tab="pullover">Pullover</button>
     <button type="button" class="tab" data-tab="timedpull">Timed pull</button>
     <button type="button" class="tab" data-tab="gradstop">Grad stop</button>
@@ -1204,6 +1476,96 @@ PAGE = r"""<!DOCTYPE html>
           <button type="button" id="btnReloadSonarSafety">Reload from board</button>
           <span class="save-line" id="sonarSaveLine"></span>
         </div>
+      </section>
+    </div>
+  </div>
+
+  <div class="tab-panel" id="tab-plots">
+    <div class="grid">
+      <section class="panel full">
+        <h2>Plots</h2>
+        <p class="tab-sub">Live traces of dashboard readings. Sampling continues while this tab is paused. Invalid sonar values appear as gaps.</p>
+        <div class="plot-health" id="plotHealth"></div>
+        <div class="row">
+          <button type="button" id="btnPlotMon" class="accent">Monitoring</button>
+          <button type="button" id="btnPlotDbg">Debugging</button>
+          <button type="button" id="btnPlotHealth">Health check</button>
+        </div>
+        <div class="cfg-grid">
+          <div class="cfg-card">
+            <div class="cfg-name">Time window</div>
+            <p class="cfg-desc">How much recent history to draw. The sampler keeps about 5 minutes.</p>
+            <div class="row">
+              <button type="button" class="plot-win" data-win="10">10 s</button>
+              <button type="button" class="plot-win" data-win="30">30 s</button>
+              <button type="button" class="plot-win" data-win="60">60 s</button>
+              <button type="button" class="plot-win" data-win="300">5 min</button>
+            </div>
+          </div>
+          <div class="cfg-card">
+            <div class="cfg-name">Layout</div>
+            <p class="cfg-desc">Overlay draws every selected series on one chart. Split uses one chart per group.</p>
+            <div class="row">
+              <button type="button" id="btnPlotOverlay">Overlay</button>
+              <button type="button" id="btnPlotSplit">Split</button>
+            </div>
+          </div>
+          <div class="cfg-card">
+            <div class="cfg-name">Y axis</div>
+            <p class="cfg-desc">Auto fits the visible values. Manual uses the min and max below.</p>
+            <div class="row">
+              <button type="button" id="btnPlotYAuto">Auto</button>
+              <button type="button" id="btnPlotYMan">Manual</button>
+            </div>
+            <div class="cfg-row" style="margin-top:.5rem">
+              <label class="cap">Min <input class="cfg-num" type="number" id="plotYMin" value="0"/></label>
+              <label class="cap">Max <input class="cfg-num" type="number" id="plotYMax" value="100"/></label>
+            </div>
+          </div>
+        </div>
+        <div class="plot-series-groups">
+          <div class="plot-group"><h3>Sonar</h3>
+            <label><input type="checkbox" class="plot-series" value="front"/> Front</label>
+            <label><input type="checkbox" class="plot-series" value="left"/> Left</label>
+            <label><input type="checkbox" class="plot-series" value="right"/> Right</label>
+          </div>
+          <div class="plot-group"><h3>Drive</h3>
+            <label><input type="checkbox" class="plot-series" value="steer_in"/> Steer in</label>
+            <label><input type="checkbox" class="plot-series" value="steer_out"/> Steer out</label>
+            <label><input type="checkbox" class="plot-series" value="thr_in"/> Throttle in</label>
+            <label><input type="checkbox" class="plot-series" value="thr_out"/> Throttle out</label>
+            <label><input type="checkbox" class="plot-series" value="forward_cap"/> Forward cap</label>
+            <label><input type="checkbox" class="plot-series" value="reverse_cap"/> Reverse cap</label>
+            <label><input type="checkbox" class="plot-series" value="drive_active"/> Drive active</label>
+            <label><input type="checkbox" class="plot-series" value="pi_control"/> Pi control</label>
+          </div>
+          <div class="plot-group"><h3>Status</h3>
+            <label><input type="checkbox" class="plot-series" value="armed"/> Armed</label>
+            <label><input type="checkbox" class="plot-series" value="rc_ok"/> RC OK</label>
+            <label><input type="checkbox" class="plot-series" value="uart_ready"/> UART ready</label>
+            <label><input type="checkbox" class="plot-series" value="sonar_active"/> Sonar active</label>
+            <label><input type="checkbox" class="plot-series" value="detection_armed"/> Detection armed</label>
+            <label><input type="checkbox" class="plot-series" value="mode"/> Mode</label>
+          </div>
+          <div class="plot-group"><h3>Detection</h3>
+            <label><input type="checkbox" class="plot-series" value="pred_conf"/> Confidence</label>
+            <label><input type="checkbox" class="plot-series" value="pred_status"/> Status</label>
+            <label><input type="checkbox" class="plot-series" value="wrong_streak"/> Wrong streak</label>
+            <label><input type="checkbox" class="plot-series" value="cooldown_remaining_ms"/> Cooldown</label>
+          </div>
+          <div class="plot-group"><h3>Indicators</h3>
+            <label><input type="checkbox" class="plot-series" value="indicator_mode"/> Mode</label>
+          </div>
+        </div>
+        <div class="row">
+          <button type="button" id="btnPlotPause">Pause</button>
+          <button type="button" id="btnPlotClear">Clear</button>
+          <button type="button" id="btnPlotCsv">Download CSV</button>
+          <button type="button" id="btnPlotSonarOn" class="ok">Sonar ON</button>
+          <button type="button" id="btnPlotSonarOff" class="bad">Sonar OFF</button>
+        </div>
+        <p class="hint" id="plotHint">Sonar traces stay empty until ranging is ON. Mode codes: MANUAL=0, AUTO=1, STOPPED=2, OVERRIDE=3, PULLOVER=4, GRADSTOP=5, TIMEDPULL=6. Indicator: OFF=0, LEFT=1, RIGHT=2, HAZARD=3. Detection: correct=1, wrong=-1, none=0.</p>
+        <div class="plot-charts" id="plotCharts"></div>
       </section>
     </div>
   </div>
@@ -1553,6 +1915,7 @@ function showTab(name) {
     p.classList.toggle("active", p.id === "tab-" + name);
   });
   try { localStorage.setItem("rcTab", name); } catch (e) {}
+  if (name === "plots" && typeof plotEnsure === "function") plotEnsure();
 }
 document.querySelectorAll(".tabs .tab").forEach(btn => {
   btn.onclick = () => showTab(btn.dataset.tab);
@@ -1794,6 +2157,7 @@ function render(s) {
   if (s.detection_error) setErr(s.detection_error);
   if (s.train_error) setErr(s.train_error);
   state.pi = !!s.pi_control;
+  if (typeof plotOnSnapshot === "function") plotOnSnapshot(s);
 }
 
 function syncTrainCfg(c) {
@@ -2222,6 +2586,335 @@ wrap.addEventListener("touchstart", onDown, {passive:false});
 wrap.addEventListener("touchmove", onMove, {passive:false});
 wrap.addEventListener("touchend", onUp);
 
+const PLOT_SERIES = ["front","left","right","steer_in","steer_out","thr_in","thr_out","forward_cap","reverse_cap","drive_active","pi_control","armed","rc_ok","uart_ready","sonar_active","detection_armed","pred_conf","pred_status","wrong_streak","cooldown_remaining_ms","indicator_mode","mode"];
+const PLOT_LABELS = {
+  front:"Front", left:"Left", right:"Right",
+  steer_in:"Steer in", steer_out:"Steer out", thr_in:"Thr in", thr_out:"Thr out",
+  forward_cap:"Fwd cap", reverse_cap:"Rev cap", drive_active:"Drive", pi_control:"Pi ctrl",
+  armed:"Armed", rc_ok:"RC OK", uart_ready:"UART", sonar_active:"Sonar",
+  detection_armed:"Detect", pred_conf:"Conf", pred_status:"Pred",
+  wrong_streak:"Wrong", cooldown_remaining_ms:"Cool ms", indicator_mode:"Ind", mode:"Mode"
+};
+const PLOT_COLORS = {
+  front:"#3dbe7f", left:"#6aa8ff", right:"#c4a35a",
+  steer_in:"#d48cff", steer_out:"#9b6bff", thr_in:"#f0a36b", thr_out:"#e07a3d",
+  forward_cap:"#7ad0c8", reverse_cap:"#4aa39c", drive_active:"#d4574a", pi_control:"#8fd46a",
+  armed:"#f2d27a", rc_ok:"#3dbe7f", uart_ready:"#6aa8ff", sonar_active:"#c4a35a",
+  detection_armed:"#d48cff", pred_conf:"#7ad0c8", pred_status:"#e07a3d",
+  wrong_streak:"#d4574a", cooldown_remaining_ms:"#9b6bff", indicator_mode:"#f0a36b", mode:"#e7ecef"
+};
+const PLOT_GROUPS = [
+  ["Sonar", ["front","left","right"]],
+  ["Drive", ["steer_in","steer_out","thr_in","thr_out","forward_cap","reverse_cap","drive_active","pi_control"]],
+  ["Status", ["armed","rc_ok","uart_ready","sonar_active","detection_armed","mode"]],
+  ["Detection", ["pred_conf","pred_status","wrong_streak","cooldown_remaining_ms"]],
+  ["Indicators", ["indicator_mode"]],
+];
+const PLOT_PRESETS = {
+  monitoring: ["front","left","right","thr_out","rc_ok"],
+  debugging: ["front","left","right","steer_in","steer_out","thr_in","thr_out","mode","drive_active"],
+  health: ["front","left","right","uart_ready","rc_ok","pred_conf","wrong_streak"],
+};
+let plotCfg = {preset:"monitoring", window_s:30, layout:"overlay", y_mode:"auto", y_min:0, y_max:100, series:PLOT_PRESETS.monitoring.slice()};
+let plotSamples = [];
+let plotPaused = false;
+let plotHydrated = false;
+let plotSaveTimer = null;
+let plotFetchTimer = null;
+let lastPlotSnap = null;
+
+function plotSelectedSeries() {
+  return PLOT_SERIES.filter(k => plotCfg.series.indexOf(k) >= 0);
+}
+
+function plotApplyCfgToUi() {
+  document.querySelectorAll(".plot-series").forEach(el => {
+    el.checked = plotCfg.series.indexOf(el.value) >= 0;
+  });
+  document.querySelectorAll(".plot-win").forEach(btn => {
+    btn.classList.toggle("accent", Number(btn.dataset.win) === Number(plotCfg.window_s));
+  });
+  $("btnPlotOverlay").classList.toggle("accent", plotCfg.layout === "overlay");
+  $("btnPlotSplit").classList.toggle("accent", plotCfg.layout === "split");
+  $("btnPlotYAuto").classList.toggle("accent", plotCfg.y_mode === "auto");
+  $("btnPlotYMan").classList.toggle("accent", plotCfg.y_mode === "manual");
+  if (document.activeElement !== $("plotYMin")) $("plotYMin").value = plotCfg.y_min;
+  if (document.activeElement !== $("plotYMax")) $("plotYMax").value = plotCfg.y_max;
+  $("btnPlotMon").classList.toggle("accent", plotCfg.preset === "monitoring");
+  $("btnPlotDbg").classList.toggle("accent", plotCfg.preset === "debugging");
+  $("btnPlotHealth").classList.toggle("accent", plotCfg.preset === "health");
+  $("btnPlotPause").textContent = plotPaused ? "Resume" : "Pause";
+}
+
+function plotCollectCfg() {
+  const series = [];
+  document.querySelectorAll(".plot-series").forEach(el => { if (el.checked) series.push(el.value); });
+  plotCfg.series = PLOT_SERIES.filter(k => series.indexOf(k) >= 0);
+  const matched = Object.keys(PLOT_PRESETS).find(name =>
+    PLOT_PRESETS[name].length === plotCfg.series.length &&
+    PLOT_PRESETS[name].every((k, i) => k === plotCfg.series[i])
+  );
+  plotCfg.preset = matched || "custom";
+  plotCfg.y_min = Number($("plotYMin").value);
+  plotCfg.y_max = Number($("plotYMax").value);
+}
+
+function plotSaveCfg() {
+  clearTimeout(plotSaveTimer);
+  plotSaveTimer = setTimeout(() => {
+    post("/api/plots/cfg", plotCfg).catch(() => {});
+  }, 250);
+}
+
+function plotSetCfg(partial, save) {
+  Object.assign(plotCfg, partial || {});
+  plotApplyCfgToUi();
+  plotEnsureCharts();
+  plotDraw();
+  if (save) plotSaveCfg();
+}
+
+function plotHealthHtml(s) {
+  if (!s) return "";
+  const live = s.sonar_active
+    ? ["front","left","right"].filter(k => typeof s[k] === "number" && s[k] >= 0).length
+    : 0;
+  const dead = 3 - live;
+  const conf = (s.pred_conf || 0);
+  const cells = [
+    ["uart", s.uart_ready ? "ready" : "down", s.uart_ready],
+    ["rc", s.rc_ok ? "OK" : "lost", s.rc_ok],
+    ["sonar live", String(live), live === 3],
+    ["sonar dead", String(dead), dead === 0],
+    ["detect conf", Number(conf).toFixed(2), true],
+  ];
+  return cells.map(([k,v,ok]) =>
+    `<div class="stat ${ok ? "ok" : "bad"}"><span class="k">${k}</span><span class="v">${v}</span></div>`
+  ).join("");
+}
+
+function plotOnSnapshot(s) {
+  lastPlotSnap = s;
+  if ($("plotHealth")) $("plotHealth").innerHTML = plotHealthHtml(s);
+  if (!plotHydrated && s.plots) {
+    plotHydrated = true;
+    plotCfg = Object.assign(plotCfg, s.plots);
+    if (!Array.isArray(plotCfg.series)) plotCfg.series = PLOT_PRESETS.monitoring.slice();
+    plotApplyCfgToUi();
+    plotEnsureCharts();
+    if ($("tab-plots") && $("tab-plots").classList.contains("active")) plotFetch();
+  }
+}
+
+function plotEnsure() {
+  plotApplyCfgToUi();
+  plotEnsureCharts();
+  plotFetch();
+  plotStartLoop();
+}
+
+function plotStartLoop() {
+  if (plotFetchTimer) return;
+  plotFetchTimer = setInterval(() => {
+    if ($("tab-plots") && $("tab-plots").classList.contains("active") && !plotPaused) plotFetch();
+  }, 400);
+}
+
+async function plotFetch() {
+  try {
+    const r = await fetch("/api/plots/history?seconds=" + encodeURIComponent(plotCfg.window_s));
+    const data = await r.json();
+    if (!plotPaused) plotSamples = data.samples || [];
+    plotDraw();
+  } catch (e) {}
+}
+
+function plotEnsureCharts() {
+  const host = $("plotCharts");
+  if (!host) return;
+  const selected = plotSelectedSeries();
+  const want = [];
+  if (plotCfg.layout === "split") {
+    PLOT_GROUPS.forEach(([name, keys]) => {
+      const ks = keys.filter(k => selected.indexOf(k) >= 0);
+      if (ks.length) want.push({id: "plot-" + name.toLowerCase(), title: name, keys: ks});
+    });
+  } else {
+    want.push({id: "plot-overlay", title: "Overlay", keys: selected});
+  }
+  const sig = want.map(w => w.id + ":" + w.keys.join(",")).join("|");
+  if (host.dataset.sig === sig) return;
+  host.dataset.sig = sig;
+  host.innerHTML = want.map(w =>
+    `<div class="plot-chart"><h3>${w.title}</h3><canvas id="${w.id}" data-keys="${w.keys.join(",")}"></canvas><div class="plot-legend" id="${w.id}-leg"></div></div>`
+  ).join("") || `<p class="hint">Select at least one series.</p>`;
+}
+
+function plotYRange(keys, samples) {
+  if (plotCfg.y_mode === "manual") {
+    const lo = Number(plotCfg.y_min), hi = Number(plotCfg.y_max);
+    if (hi > lo) return [lo, hi];
+  }
+  let lo = Infinity, hi = -Infinity;
+  samples.forEach(s => {
+    keys.forEach(k => {
+      const v = s[k];
+      if (v === null || v === undefined || Number.isNaN(Number(v))) return;
+      const n = Number(v);
+      if (n < lo) lo = n;
+      if (n > hi) hi = n;
+    });
+  });
+  if (!isFinite(lo) || !isFinite(hi)) return [0, 1];
+  if (lo === hi) { lo -= 1; hi += 1; }
+  const pad = (hi - lo) * 0.08;
+  return [lo - pad, hi + pad];
+}
+
+function plotDrawOne(canvas, keys, samples) {
+  const cssW = canvas.clientWidth || 640;
+  const cssH = canvas.clientHeight || 220;
+  const dpr = window.devicePixelRatio || 1;
+  canvas.width = Math.max(1, Math.round(cssW * dpr));
+  canvas.height = Math.max(1, Math.round(cssH * dpr));
+  const ctx = canvas.getContext("2d");
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.fillStyle = "#0a0e12";
+  ctx.fillRect(0, 0, cssW, cssH);
+  const padL = 44, padR = 12, padT = 10, padB = 26;
+  const w = cssW - padL - padR, h = cssH - padT - padB;
+  const now = samples.length ? samples[samples.length - 1].t_ms : Date.now();
+  const t0 = now - plotCfg.window_s * 1000;
+  const [ymin, ymax] = plotYRange(keys, samples);
+  const xOf = t => padL + ((t - t0) / (plotCfg.window_s * 1000)) * w;
+  const yOf = v => padT + (1 - (v - ymin) / (ymax - ymin)) * h;
+  ctx.strokeStyle = "#2a3138";
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(padL, padT); ctx.lineTo(padL, padT + h); ctx.lineTo(padL + w, padT + h);
+  ctx.stroke();
+  ctx.fillStyle = "#8b959e";
+  ctx.font = "11px IBM Plex Mono, ui-monospace, monospace";
+  ctx.textAlign = "right";
+  ctx.textBaseline = "middle";
+  for (let i = 0; i <= 4; i++) {
+    const v = ymin + (ymax - ymin) * (i / 4);
+    const y = yOf(v);
+    ctx.strokeStyle = "#1b232b";
+    ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(padL + w, y); ctx.stroke();
+    ctx.fillStyle = "#8b959e";
+    ctx.fillText(Math.abs(v) >= 10 ? v.toFixed(0) : v.toFixed(2), padL - 6, y);
+  }
+  ctx.textAlign = "center";
+  ctx.textBaseline = "top";
+  ctx.fillText("-" + plotCfg.window_s + "s", padL, padT + h + 6);
+  ctx.fillText("now", padL + w, padT + h + 6);
+  keys.forEach(k => {
+    ctx.strokeStyle = PLOT_COLORS[k] || "#e7ecef";
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    let drawing = false;
+    samples.forEach(s => {
+      const raw = s[k];
+      if (raw === null || raw === undefined) { drawing = false; return; }
+      const x = xOf(s.t_ms), y = yOf(Number(raw));
+      if (!drawing) { ctx.moveTo(x, y); drawing = true; }
+      else ctx.lineTo(x, y);
+    });
+    ctx.stroke();
+    if (["front","left","right"].indexOf(k) >= 0) {
+      ctx.fillStyle = "#5b656e";
+      ctx.font = "10px IBM Plex Sans, Segoe UI, sans-serif";
+      ctx.textAlign = "center";
+      samples.forEach((s, i) => {
+        if (s[k] !== null && s[k] !== undefined) return;
+        const prev = i > 0 ? samples[i-1][k] : 1;
+        if (prev === null || prev === undefined) return;
+        ctx.fillText("no echo", xOf(s.t_ms), padT + 8);
+      });
+    }
+  });
+  const last = samples.length ? samples[samples.length - 1] : null;
+  const leg = $(canvas.id + "-leg");
+  if (leg) {
+    leg.innerHTML = keys.map(k => {
+      let val = "—";
+      if (last && last[k] !== null && last[k] !== undefined) val = Number(last[k]).toFixed(2).replace(/\.00$/, "");
+      else if (last && ["front","left","right"].indexOf(k) >= 0) val = "no echo";
+      return `<span><i class="swatch" style="background:${PLOT_COLORS[k]}"></i>${PLOT_LABELS[k] || k} ${val}</span>`;
+    }).join("");
+  }
+}
+
+function plotDraw() {
+  plotEnsureCharts();
+  document.querySelectorAll("#plotCharts canvas").forEach(cv => {
+    const keys = (cv.dataset.keys || "").split(",").filter(Boolean);
+    plotDrawOne(cv, keys, plotSamples);
+  });
+}
+
+function plotBind() {
+  if (!$("btnPlotMon")) return;
+  $("btnPlotMon").onclick = () => plotSetCfg({preset:"monitoring", series:PLOT_PRESETS.monitoring.slice()}, true);
+  $("btnPlotDbg").onclick = () => plotSetCfg({preset:"debugging", series:PLOT_PRESETS.debugging.slice()}, true);
+  $("btnPlotHealth").onclick = () => plotSetCfg({preset:"health", series:PLOT_PRESETS.health.slice()}, true);
+  document.querySelectorAll(".plot-win").forEach(btn => {
+    btn.onclick = () => {
+      plotSetCfg({window_s: Number(btn.dataset.win)}, true);
+      if (!plotPaused) plotFetch();
+    };
+  });
+  $("btnPlotOverlay").onclick = () => plotSetCfg({layout:"overlay"}, true);
+  $("btnPlotSplit").onclick = () => plotSetCfg({layout:"split"}, true);
+  $("btnPlotYAuto").onclick = () => plotSetCfg({y_mode:"auto"}, true);
+  $("btnPlotYMan").onclick = () => plotSetCfg({y_mode:"manual"}, true);
+  $("plotYMin").onchange = () => { plotCollectCfg(); plotSetCfg({y_mode:"manual"}, true); };
+  $("plotYMax").onchange = () => { plotCollectCfg(); plotSetCfg({y_mode:"manual"}, true); };
+  document.querySelectorAll(".plot-series").forEach(el => {
+    el.onchange = () => {
+      plotCollectCfg();
+      plotApplyCfgToUi();
+      $("plotCharts").dataset.sig = "";
+      plotEnsureCharts();
+      plotDraw();
+      plotSaveCfg();
+    };
+  });
+  $("btnPlotPause").onclick = () => {
+    plotPaused = !plotPaused;
+    plotApplyCfgToUi();
+    if (!plotPaused) plotFetch();
+  };
+  $("btnPlotClear").onclick = async () => {
+    try { await post("/api/plots/clear", {}); plotSamples = []; plotDraw(); } catch (e) {}
+  };
+  $("btnPlotCsv").onclick = () => {
+    const cols = ["t_ms"].concat(PLOT_SERIES);
+    const lines = [cols.join(",")];
+    plotSamples.forEach(s => {
+      lines.push(cols.map(c => (s[c] === null || s[c] === undefined) ? "" : s[c]).join(","));
+    });
+    const blob = new Blob([lines.join("\n")], {type:"text/csv"});
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = "plots.csv";
+    a.click();
+    URL.revokeObjectURL(a.href);
+  };
+  $("btnPlotSonarOn").onclick = () => post("/api/sonar/on");
+  $("btnPlotSonarOff").onclick = () => post("/api/sonar/off");
+  window.addEventListener("resize", () => {
+    if ($("tab-plots") && $("tab-plots").classList.contains("active")) plotDraw();
+  });
+  plotApplyCfgToUi();
+  plotStartLoop();
+}
+plotBind();
+try {
+  if (localStorage.getItem("rcTab") === "plots") plotEnsure();
+} catch (e) {}
+
 const es = new EventSource("/api/stream");
 es.onmessage = (ev) => { try { render(JSON.parse(ev.data)); } catch(_){} };
 es.onerror = () => { $("joyRead").textContent = "stream reconnecting…"; };
@@ -2264,6 +2957,59 @@ def api_health():
     with _client_lock:
         uart_ok = _client is not None and _client._ser is not None and _client._ser.is_open
     return jsonify({"ok": True, "uart": uart_ok, "port": PORT}), 200
+
+
+@app.get("/api/plots/history")
+def api_plots_history():
+    default_s = 30.0
+    with _lock:
+        try:
+            default_s = float((_state.get("plots") or PLOT_DEFAULTS).get("window_s") or 30)
+        except (TypeError, ValueError):
+            default_s = 30.0
+    raw = request.args.get("seconds")
+    try:
+        seconds = float(raw) if raw not in (None, "") else default_s
+    except (TypeError, ValueError):
+        seconds = default_s
+    seconds = max(1.0, min(float(PLOT_BUFFER_S), seconds))
+    samples = _plot_history(seconds)
+    with _lock:
+        plots = _normalize_plots_cfg(deepcopy(_state.get("plots") or PLOT_DEFAULTS))
+    return jsonify(
+        {
+            "ok": True,
+            "seconds": seconds,
+            "sample_ms": PLOT_SAMPLE_MS,
+            "buffer_s": PLOT_BUFFER_S,
+            "plots": plots,
+            "samples": samples,
+            "count": len(samples),
+        }
+    )
+
+
+@app.post("/api/plots/cfg")
+def api_plots_cfg():
+    try:
+        data = request.get_json(silent=True) or {}
+        with _lock:
+            cur = deepcopy(_state.get("plots") or PLOT_DEFAULTS)
+            cur.update(data)
+            if "series" in data:
+                cur["series"] = data.get("series")
+            _state["plots"] = _normalize_plots_cfg(cur)
+        _persist_dashboard_settings()
+        return jsonify(_snapshot())
+    except Exception as exc:
+        return _err(exc)
+
+
+@app.post("/api/plots/clear")
+def api_plots_clear():
+    with _plot_lock:
+        _plot_buf.clear()
+    return jsonify({"ok": True, "count": 0})
 
 
 @app.get("/api/state")
@@ -3247,6 +3993,7 @@ def _shutdown(*_args: Any) -> None:
         _leds.close()
     except Exception:
         pass
+    _plot_stop.set()
 
 
 def main() -> None:
@@ -3263,6 +4010,8 @@ def main() -> None:
         print("Dashboard settings loaded from JSON.")
     except Exception as exc:
         print(f"WARN: dashboard settings load failed: {exc}", file=sys.stderr)
+
+    _start_plot_sampler()
 
     try:
         c = _get_client()

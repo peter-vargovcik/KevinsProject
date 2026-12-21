@@ -999,18 +999,23 @@ PAGE = r"""<!DOCTYPE html>
   }
   header {
     position: sticky; top: 0; z-index: 20;
-    padding: .55rem 1.25rem .75rem;
-    display: flex; flex-direction: column; gap: .55rem;
+    padding: .55rem 1.25rem;
+    display: flex; flex-wrap: wrap; gap: .65rem 1rem;
+    align-items: center;
     border-bottom: 1px solid var(--line);
     background: rgba(12, 15, 18, 0.94);
   }
   .dash-banner {
-    display: block; width: 100%; height: auto; max-height: 92px;
-    object-fit: contain; object-position: left center;
+    display: block; flex: 1 1 18rem; min-width: 0;
+    width: 100%; height: 72px; max-height: 80px;
+    object-fit: contain; object-position: center;
   }
-  .header-bar {
-    display: flex; flex-wrap: wrap; gap: .75rem 1.25rem;
-    align-items: center; justify-content: space-between;
+  .header-actions { flex: 0 1 auto; min-width: 0; max-width: 100%; }
+  header .uart-pill { flex: 0 0 auto; }
+  @media (max-width: 820px) {
+    header .uart-pill { order: 1; }
+    .dash-banner { order: 2; flex-basis: 100%; }
+    .header-actions { order: 3; }
   }
   h1 { margin: 0; font-size: 1.45rem; font-weight: 600; letter-spacing: .02em; }
   .upload-status { min-height: 1.2em; margin: .45rem 0 0; font-size: .85rem; color: var(--muted); }
@@ -1385,16 +1390,14 @@ PAGE = r"""<!DOCTYPE html>
 </head>
 <body>
 <header>
+  <div class="uart-pill" id="uartReady">UART …</div>
   <img class="dash-banner" src="/dashboard-banner.png" alt="Wrong-Way Arrow RC Car dashboard"/>
-  <div class="header-bar">
-    <div class="uart-pill" id="uartReady">UART …</div>
-    <div class="row">
-      <button type="button" id="btnRefresh" class="accent">Refresh STATUS</button>
-      <button type="button" id="btnStop" class="bad">STOP</button>
-      <button type="button" id="btnReset">RESET</button>
-      <button type="button" id="btnManual">MANUAL</button>
-      <button type="button" id="btnPowerOff" class="bad">Power off Pi</button>
-    </div>
+  <div class="row header-actions">
+    <button type="button" id="btnRefresh" class="accent">Refresh STATUS</button>
+    <button type="button" id="btnStop" class="bad">STOP</button>
+    <button type="button" id="btnReset">RESET</button>
+    <button type="button" id="btnManual">MANUAL</button>
+    <button type="button" id="btnPowerOff" class="bad">Power off Pi</button>
   </div>
 </header>
 

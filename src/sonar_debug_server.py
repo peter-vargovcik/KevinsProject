@@ -32,7 +32,7 @@ from typing import Any, Deque, Optional
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from flask import Flask, Response, jsonify, render_template_string, request
+from flask import Flask, Response, jsonify, render_template_string, request, send_file
 
 from dashboard_settings import (  # noqa: E402
     DEFAULTS as DASHBOARD_DEFAULTS,
@@ -46,6 +46,7 @@ from train_capture import TrainCapture  # noqa: E402
 
 HOST = "0.0.0.0"
 PORT = 8088
+BANNER_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "docs", "dashboard_header_banner.png")
 DEFAULT_CAP = 25
 DEFAULT_JOYSTICK_MS = 280
 LOG_MAX = 80
@@ -972,7 +973,7 @@ PAGE = r"""<!DOCTYPE html>
 <head>
 <meta charset="utf-8"/>
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no"/>
-<title>RC test console</title>
+<title>Wrong-Way Arrow RC Car dashboard</title>
 <style>
   :root {
     --bg: #0c0f12;
@@ -998,13 +999,24 @@ PAGE = r"""<!DOCTYPE html>
   }
   header {
     position: sticky; top: 0; z-index: 20;
-    padding: 1rem 1.25rem;
-    display: flex; flex-wrap: wrap; gap: .75rem 1.25rem;
-    align-items: baseline; justify-content: space-between;
+    padding: .55rem 1.25rem .75rem;
+    display: flex; flex-direction: column; gap: .55rem;
     border-bottom: 1px solid var(--line);
     background: rgba(12, 15, 18, 0.94);
   }
+  .dash-banner {
+    display: block; width: 100%; height: auto; max-height: 92px;
+    object-fit: contain; object-position: left center;
+  }
+  .header-bar {
+    display: flex; flex-wrap: wrap; gap: .75rem 1.25rem;
+    align-items: center; justify-content: space-between;
+  }
   h1 { margin: 0; font-size: 1.45rem; font-weight: 600; letter-spacing: .02em; }
+  .upload-status { min-height: 1.2em; margin: .45rem 0 0; font-size: .85rem; color: var(--muted); }
+  .upload-status.busy { color: var(--accent); }
+  .upload-status.ok { color: var(--ok); }
+  .upload-status.bad { color: var(--bad); }
   .sub { color: var(--muted); font-size: .9rem; }
   .shell { padding: 0.75rem 1.25rem 1.5rem; }
   .status-row {
@@ -1373,17 +1385,16 @@ PAGE = r"""<!DOCTYPE html>
 </head>
 <body>
 <header>
-  <div>
-    <h1>RC test console</h1>
-    <div class="sub">Pi ↔ RP2040 · Wi‑Fi bench · default throttle cap 25%</div>
+  <img class="dash-banner" src="/dashboard-banner.png" alt="Wrong-Way Arrow RC Car dashboard"/>
+  <div class="header-bar">
     <div class="uart-pill" id="uartReady">UART …</div>
-  </div>
-  <div class="row">
-    <button type="button" id="btnRefresh" class="accent">Refresh STATUS</button>
-    <button type="button" id="btnStop" class="bad">STOP</button>
-    <button type="button" id="btnReset">RESET</button>
-    <button type="button" id="btnManual">MANUAL</button>
-    <button type="button" id="btnPowerOff" class="bad">Power off Pi</button>
+    <div class="row">
+      <button type="button" id="btnRefresh" class="accent">Refresh STATUS</button>
+      <button type="button" id="btnStop" class="bad">STOP</button>
+      <button type="button" id="btnReset">RESET</button>
+      <button type="button" id="btnManual">MANUAL</button>
+      <button type="button" id="btnPowerOff" class="bad">Power off Pi</button>
+    </div>
   </div>
 </header>
 
@@ -1826,6 +1837,7 @@ PAGE = r"""<!DOCTYPE html>
           <input type="file" id="trainModelFile" accept=".zip,application/zip"/>
           <button type="button" id="btnTrainUpload" class="ok">Upload model to Pi</button>
         </div>
+        <p class="upload-status" id="trainUploadStatus"></p>
         <p class="hint" id="trainModelStatus">Model: —</p>
       </section>
       <section class="panel">
@@ -2506,20 +2518,58 @@ $("btnTrainClearAll").onclick = () => {
   if (!confirm("Clear ALL training images for every class?")) return;
   return post("/api/train/clear", { all: true });
 };
-$("btnTrainUpload").onclick = async () => {
+function setUploadStatus(text, kind) {
+  const el = $("trainUploadStatus");
+  if (!el) return;
+  el.textContent = text || "";
+  el.className = "upload-status" + (kind ? " " + kind : "");
+}
+$("btnTrainUpload").onclick = () => {
   const f = $("trainModelFile").files && $("trainModelFile").files[0];
-  if (!f) { setErr("Choose a Teachable Machine TFLite Quantized zip first"); return; }
-  try {
-    setErr("");
-    const fd = new FormData();
-    fd.append("file", f);
-    const r = await fetch("/api/train/model/upload", { method: "POST", body: fd });
-    const data = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(data.error || data.message || r.statusText);
-    render(data);
-  } catch (e) {
-    setErr(e.message);
+  if (!f) {
+    const msg = "Choose a Teachable Machine TFLite Quantized zip first";
+    setUploadStatus("Error: " + msg, "bad");
+    setErr(msg);
+    return;
   }
+  const btn = $("btnTrainUpload");
+  btn.disabled = true;
+  setErr("");
+  setUploadStatus("Uploading… 0%", "busy");
+  const fd = new FormData();
+  fd.append("file", f);
+  const xhr = new XMLHttpRequest();
+  xhr.open("POST", "/api/train/model/upload");
+  xhr.upload.onprogress = (ev) => {
+    if (!ev.lengthComputable) {
+      setUploadStatus("Uploading…", "busy");
+      return;
+    }
+    const pct = Math.max(0, Math.min(100, Math.round((ev.loaded / ev.total) * 100)));
+    setUploadStatus("Uploading… " + pct + "%", "busy");
+  };
+  xhr.upload.onload = () => setUploadStatus("Processing…", "busy");
+  xhr.onerror = () => {
+    btn.disabled = false;
+    const msg = "Upload failed";
+    setUploadStatus("Error: " + msg, "bad");
+    setErr(msg);
+  };
+  xhr.onload = () => {
+    btn.disabled = false;
+    let data = {};
+    try { data = JSON.parse(xhr.responseText || "{}"); } catch (e) { data = {}; }
+    if (xhr.status < 200 || xhr.status >= 300) {
+      const msg = data.error || data.message || xhr.statusText || "Upload failed";
+      setUploadStatus("Error: " + msg, "bad");
+      setErr(msg);
+      return;
+    }
+    render(data);
+    const labs = ((data.train_model || {}).labels || []).join(", ") || "installed";
+    setUploadStatus("Done · labels: " + labs, "ok");
+  };
+  xhr.send(fd);
 };
 
 /* ---- joystick ---- */
@@ -2949,6 +2999,13 @@ def _err(exc: Exception, code: int = 500):
 @app.get("/")
 def index():
     return render_template_string(PAGE)
+
+
+@app.get("/dashboard-banner.png")
+def dashboard_banner():
+    if not os.path.isfile(BANNER_PATH):
+        return jsonify({"error": "Dashboard banner missing"}), 404
+    return send_file(BANNER_PATH, mimetype="image/png")
 
 
 @app.get("/api/health")

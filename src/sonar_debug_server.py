@@ -19,11 +19,14 @@ Features:
 from __future__ import annotations
 
 import atexit
+import csv
+import io
 import json
 import os
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from collections import deque
@@ -47,6 +50,7 @@ from train_capture import TrainCapture  # noqa: E402
 HOST = "0.0.0.0"
 PORT = 8088
 BANNER_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "docs", "dashboard_header_banner.png")
+TIMING_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data", "timing_runs.json")
 DEFAULT_CAP = 25
 DEFAULT_JOYSTICK_MS = 280
 LOG_MAX = 80
@@ -427,6 +431,8 @@ def _auto_emergency(mode: str, side: str) -> None:
             else:
                 manoeuvre = "GRADSTOP"
             saved_ind = _apply_emergency_indicators(c, manoeuvre, side_u)
+            if _timing_detection_armed():
+                _timing_begin_wait(manoeuvre, side_u, "detection")
             if mode_u == "PULLOVER":
                 if side_u == "LEFT":
                     msg = c.pullover_left()
@@ -448,10 +454,12 @@ def _auto_emergency(mode: str, side: str) -> None:
                 msg = c.gradstop()
                 waiter = _wait_auto_gradstop_done
         _push_log(msg)
+        _timing_note_ok(msg)
         threading.Thread(
             target=waiter, args=(c, saved_ind), daemon=True, name="emerg-wait"
         ).start()
     except Exception as exc:
+        _timing_cancel_wait()
         _push_log(f"ERR,AUTO_EMERGENCY,{exc}")
         _get_detection().set_pullover_busy(False)
 
@@ -607,6 +615,7 @@ def _on_line(line: str) -> None:
         _push_log(line)
         if line.startswith("ERR,PULLOVER,BLIND") or line.startswith("ERR,TIMEDPULL,BLIND"):
             print(line, flush=True)
+        _timing_on_line(line)
         if (
             line.startswith("DONE,PULLOVER")
             or line.startswith("ERR,PULLOVER")
@@ -638,6 +647,458 @@ def _ensure_heartbeat() -> None:
         _hb_started = True
 
 
+_timing_lock = threading.Lock()
+_timing: dict[str, Any] = {
+    "state": "idle",
+    "manoeuvre": "",
+    "side": "",
+    "source": "",
+    "t0": None,
+    "visual_ms": None,
+    "board_ms": None,
+    "board_result": "",
+    "laps": [],
+    "expected_ms": None,
+    "detection_watch": False,
+    "open_trial_id": None,
+    "error": "",
+}
+_trials: list[dict[str, Any]] = []
+_trial_seq = 1
+_trials_loaded = False
+
+
+def _timing_expected_ms(manoeuvre: str) -> Optional[int]:
+    with _lock:
+        if manoeuvre == "GRADSTOP":
+            gs = _state.get("gradual_stop") or GRADUAL_STOP_DEFAULTS
+            try:
+                return int(gs.get("duration_ms", 2500))
+            except (TypeError, ValueError):
+                return 2500
+        if manoeuvre == "TIMEDPULL":
+            tp = _state.get("timed_pull") or TIMED_PULL_DEFAULTS
+            try:
+                return int(tp.get("creep_ms", 0)) + int(tp.get("turn_ms", 0)) + int(tp.get("straight_ms", 0))
+            except (TypeError, ValueError):
+                return None
+    return None
+
+
+def _timing_elapsed_ms(t0: Optional[float]) -> Optional[int]:
+    if t0 is None:
+        return None
+    return max(0, int((time.monotonic() - float(t0)) * 1000))
+
+
+def _timing_ok_matches(manoeuvre: str, side: str, line: str) -> bool:
+    if manoeuvre == "PULLOVER":
+        return line.startswith(f"OK,PULLOVER,{side}")
+    if manoeuvre == "TIMEDPULL":
+        return line.startswith(f"OK,TIMEDPULL,{side}")
+    if manoeuvre == "GRADSTOP":
+        return line == "OK,GRADSTOP" or line.startswith("OK,GRADSTOP\n")
+    return False
+
+
+def _timing_board_finish(manoeuvre: str, line: str) -> bool:
+    if manoeuvre == "PULLOVER":
+        return line.startswith("DONE,PULLOVER") or line.startswith("ERR,PULLOVER")
+    if manoeuvre == "TIMEDPULL":
+        return line.startswith("DONE,TIMEDPULL") or line.startswith("ERR,TIMEDPULL")
+    if manoeuvre == "GRADSTOP":
+        return line.startswith("DONE,GRADSTOP") or (
+            line.startswith("ERR,GRADSTOP") and not line.startswith("ERR,GRADSTOP,SET")
+        )
+    return False
+
+
+def _timing_load() -> None:
+    global _trials, _trial_seq, _trials_loaded
+    if _trials_loaded:
+        return
+    rows: list[dict[str, Any]] = []
+    try:
+        if os.path.isfile(TIMING_PATH):
+            with open(TIMING_PATH, encoding="utf-8") as fh:
+                data = json.load(fh)
+            if isinstance(data, list):
+                rows = [row for row in data if isinstance(row, dict)]
+    except Exception:
+        rows = []
+    seq = 1
+    for row in rows:
+        try:
+            seq = max(seq, int(row.get("id", 0)) + 1)
+        except (TypeError, ValueError):
+            pass
+    with _timing_lock:
+        _trials = rows
+        _trial_seq = seq
+        _trials_loaded = True
+
+
+def _timing_save_locked() -> None:
+    folder = os.path.dirname(TIMING_PATH)
+    os.makedirs(folder, exist_ok=True)
+    text = json.dumps(_trials, indent=2) + "\n"
+    fd, tmp_name = tempfile.mkstemp(dir=folder, prefix=".timing_runs.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, TIMING_PATH)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _timing_public_locked() -> dict[str, Any]:
+    state = str(_timing.get("state") or "idle")
+    visual = _timing.get("visual_ms")
+    board = _timing.get("board_ms")
+    if state in ("running", "stopped") and _timing.get("t0") is not None:
+        if state == "running":
+            visual = _timing_elapsed_ms(_timing.get("t0"))
+        if board is None:
+            board = _timing_elapsed_ms(_timing.get("t0"))
+    gap = None
+    if isinstance(visual, int) and isinstance(_timing.get("board_ms"), int):
+        gap = int(visual) - int(_timing["board_ms"])
+    return {
+        "state": state,
+        "manoeuvre": _timing.get("manoeuvre") or "",
+        "side": _timing.get("side") or "",
+        "source": _timing.get("source") or "",
+        "visual_ms": visual,
+        "board_ms": _timing.get("board_ms") if _timing.get("board_ms") is not None else board,
+        "board_frozen": _timing.get("board_ms") is not None,
+        "board_result": _timing.get("board_result") or "",
+        "laps": list(_timing.get("laps") or []),
+        "expected_ms": _timing.get("expected_ms"),
+        "detection_watch": bool(_timing.get("detection_watch")),
+        "error": _timing.get("error") or "",
+        "trials": deepcopy(_trials),
+        "gap_ms": gap,
+    }
+
+
+def timing_snapshot() -> dict[str, Any]:
+    _timing_load()
+    with _timing_lock:
+        return _timing_public_locked()
+
+
+def _timing_detection_armed() -> bool:
+    with _timing_lock:
+        return bool(_timing.get("detection_watch")) and _timing.get("state") == "idle"
+
+
+def _timing_begin_wait(manoeuvre: str, side: str, source: str) -> None:
+    _timing_load()
+    expected = _timing_expected_ms(manoeuvre)
+    with _timing_lock:
+        if _timing.get("state") not in ("idle", "stopped"):
+            raise RuntimeError("Timing watch is already active")
+        if _timing.get("open_trial_id") is not None and _timing.get("board_ms") is None:
+            raise RuntimeError("Previous trial is still waiting for the board")
+        _timing.update(
+            {
+                "state": "waiting",
+                "manoeuvre": manoeuvre,
+                "side": side,
+                "source": source,
+                "t0": None,
+                "visual_ms": None,
+                "board_ms": None,
+                "board_result": "",
+                "laps": [],
+                "expected_ms": expected,
+                "open_trial_id": None,
+                "error": "",
+                "detection_watch": False if source == "detection" else bool(_timing.get("detection_watch")),
+            }
+        )
+
+
+def _timing_start_clock_locked() -> None:
+    if _timing.get("state") != "waiting":
+        return
+    _timing["state"] = "running"
+    _timing["t0"] = time.monotonic()
+    _timing["visual_ms"] = 0
+    _timing["error"] = ""
+
+
+def _timing_note_ok(line: str) -> None:
+    with _timing_lock:
+        if _timing.get("state") == "waiting" and _timing_ok_matches(
+            str(_timing.get("manoeuvre") or ""),
+            str(_timing.get("side") or ""),
+            line or "",
+        ):
+            _timing_start_clock_locked()
+
+
+def _timing_cancel_wait() -> None:
+    with _timing_lock:
+        if _timing.get("state") != "waiting":
+            return
+        _timing["state"] = "idle"
+        _timing["error"] = _timing.get("error") or "Manoeuvre was not confirmed"
+        _timing["t0"] = None
+
+
+def _timing_apply_board_locked(line: str) -> None:
+    if _timing.get("board_ms") is not None:
+        return
+    if _timing.get("t0") is None:
+        return
+    _timing["board_ms"] = _timing_elapsed_ms(_timing.get("t0"))
+    _timing["board_result"] = line
+    trial_id = _timing.get("open_trial_id")
+    if trial_id is None:
+        return
+    for row in _trials:
+        if row.get("id") == trial_id:
+            row["board_ms"] = _timing["board_ms"]
+            row["result"] = line
+            if isinstance(row.get("visual_ms"), int):
+                row["gap_ms"] = int(row["visual_ms"]) - int(row["board_ms"])
+            break
+    _timing["open_trial_id"] = None
+    _timing_save_locked()
+
+
+def _timing_on_line(line: str) -> None:
+    text = (line or "").strip()
+    if not text:
+        return
+    _timing_load()
+    with _timing_lock:
+        state = _timing.get("state")
+        manoeuvre = str(_timing.get("manoeuvre") or "")
+        side = str(_timing.get("side") or "")
+        if state == "waiting":
+            if _timing_ok_matches(manoeuvre, side, text):
+                _timing_start_clock_locked()
+            elif text.startswith("ERR,"):
+                _timing["state"] = "idle"
+                _timing["error"] = text
+                _timing["t0"] = None
+            return
+        if (
+            state in ("running", "stopped", "idle")
+            and _timing.get("t0") is not None
+            and _timing.get("board_ms") is None
+            and _timing_board_finish(manoeuvre, text)
+        ):
+            _timing_apply_board_locked(text)
+
+
+def _timing_start_free() -> None:
+    _timing_load()
+    with _timing_lock:
+        if _timing.get("state") not in ("idle", "stopped"):
+            raise RuntimeError("Timing watch is already active")
+        _timing.update(
+            {
+                "state": "running",
+                "manoeuvre": "FREE",
+                "side": "",
+                "source": "free",
+                "t0": time.monotonic(),
+                "visual_ms": 0,
+                "board_ms": None,
+                "board_result": "",
+                "laps": [],
+                "expected_ms": None,
+                "open_trial_id": None,
+                "error": "",
+            }
+        )
+
+
+def _timing_lap() -> None:
+    with _timing_lock:
+        if _timing.get("state") != "running":
+            raise RuntimeError("Lap needs a running watch")
+        laps = list(_timing.get("laps") or [])
+        laps.append(_timing_elapsed_ms(_timing.get("t0")))
+        _timing["laps"] = laps
+
+
+def _timing_stop() -> None:
+    global _trial_seq
+    _timing_load()
+    with _timing_lock:
+        if _timing.get("state") != "running":
+            raise RuntimeError("Stop watch needs a running watch")
+        visual = _timing_elapsed_ms(_timing.get("t0"))
+        _timing["visual_ms"] = visual
+        _timing["state"] = "stopped"
+        board = _timing.get("board_ms")
+        source = str(_timing.get("source") or "")
+        result = str(_timing.get("board_result") or "")
+        if source == "free":
+            result = "FREE"
+            board = None
+        gap = None
+        if isinstance(visual, int) and isinstance(board, int):
+            gap = visual - board
+        row = {
+            "id": _trial_seq,
+            "saved_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "manoeuvre": _timing.get("manoeuvre") or "",
+            "side": _timing.get("side") or "",
+            "source": source,
+            "visual_ms": visual,
+            "board_ms": board,
+            "gap_ms": gap,
+            "expected_ms": _timing.get("expected_ms"),
+            "result": result or ("WAITING" if source != "free" else "FREE"),
+            "verdict": "",
+            "note": "",
+            "laps": list(_timing.get("laps") or []),
+        }
+        _trial_seq += 1
+        _trials.append(row)
+        if source != "free" and board is None:
+            _timing["open_trial_id"] = row["id"]
+        else:
+            _timing["open_trial_id"] = None
+        _timing_save_locked()
+
+
+def _timing_reset() -> None:
+    with _timing_lock:
+        if _timing.get("state") in ("waiting", "running"):
+            raise RuntimeError("Stop the watch before reset")
+        watch = bool(_timing.get("detection_watch"))
+        open_id = _timing.get("open_trial_id")
+        board_ms = _timing.get("board_ms")
+        board_result = _timing.get("board_result")
+        manoeuvre = _timing.get("manoeuvre")
+        t0 = _timing.get("t0")
+        _timing.update(
+            {
+                "state": "idle",
+                "manoeuvre": manoeuvre if open_id is not None else "",
+                "side": _timing.get("side") if open_id is not None else "",
+                "source": _timing.get("source") if open_id is not None else "",
+                "t0": t0 if open_id is not None else None,
+                "visual_ms": None,
+                "board_ms": board_ms if open_id is not None else None,
+                "board_result": board_result if open_id is not None else "",
+                "laps": [],
+                "expected_ms": None,
+                "detection_watch": watch,
+                "open_trial_id": open_id,
+                "error": "",
+            }
+        )
+        if open_id is None:
+            _timing["manoeuvre"] = ""
+            _timing["side"] = ""
+            _timing["source"] = ""
+            _timing["t0"] = None
+
+
+def _timing_set_detection_watch(armed: bool) -> None:
+    with _timing_lock:
+        if armed and _timing.get("state") not in ("idle", "stopped"):
+            raise RuntimeError("Finish the current watch before arming detection timing")
+        _timing["detection_watch"] = bool(armed)
+        if armed:
+            _timing["error"] = ""
+
+
+def _timing_update_trial(trial_id: int, note: Optional[str], verdict: Optional[str]) -> None:
+    _timing_load()
+    with _timing_lock:
+        for row in _trials:
+            if int(row.get("id", -1)) != int(trial_id):
+                continue
+            if note is not None:
+                row["note"] = str(note)[:240]
+            if verdict is not None:
+                verdict_u = str(verdict).strip().lower()
+                if verdict_u not in ("", "pass", "fail"):
+                    raise RuntimeError("Verdict must be pass or fail")
+                row["verdict"] = verdict_u
+            _timing_save_locked()
+            return
+    raise RuntimeError("Trial not found")
+
+
+def _timing_delete_trial(trial_id: int) -> None:
+    _timing_load()
+    with _timing_lock:
+        kept = [row for row in _trials if int(row.get("id", -1)) != int(trial_id)]
+        if len(kept) == len(_trials):
+            raise RuntimeError("Trial not found")
+        _trials[:] = kept
+        if _timing.get("open_trial_id") == trial_id:
+            _timing["open_trial_id"] = None
+        _timing_save_locked()
+
+
+def _timing_clear_trials() -> None:
+    _timing_load()
+    with _timing_lock:
+        _trials.clear()
+        _timing["open_trial_id"] = None
+        _timing_save_locked()
+
+
+def _timing_csv() -> str:
+    _timing_load()
+    with _timing_lock:
+        rows = deepcopy(_trials)
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(
+        [
+            "id",
+            "saved_at",
+            "manoeuvre",
+            "side",
+            "source",
+            "visual_ms",
+            "board_ms",
+            "gap_ms",
+            "expected_ms",
+            "result",
+            "verdict",
+            "note",
+            "laps",
+        ]
+    )
+    for row in rows:
+        writer.writerow(
+            [
+                row.get("id", ""),
+                row.get("saved_at", ""),
+                row.get("manoeuvre", ""),
+                row.get("side", ""),
+                row.get("source", ""),
+                row.get("visual_ms", ""),
+                row.get("board_ms", ""),
+                row.get("gap_ms", ""),
+                row.get("expected_ms", ""),
+                row.get("result", ""),
+                row.get("verdict", ""),
+                row.get("note", ""),
+                " ".join(str(x) for x in (row.get("laps") or [])),
+            ]
+        )
+    return buf.getvalue()
+
+
 def _snapshot() -> dict[str, Any]:
     with _lock:
         snap = dict(_state)
@@ -652,6 +1113,7 @@ def _snapshot() -> dict[str, Any]:
         snap["log"] = list(_log)
     snap.update(_get_detection().snapshot())
     snap.update(_get_train().snapshot())
+    snap["timing"] = timing_snapshot()
     return snap
 
 
@@ -1023,7 +1485,8 @@ PAGE = r"""<!DOCTYPE html>
   .upload-status.ok { color: var(--ok); }
   .upload-status.bad { color: var(--bad); }
   .sub { color: var(--muted); font-size: .9rem; }
-  .shell { padding: 0.75rem 1.25rem 1.5rem; }
+  .shell { padding: 0.75rem 1.25rem 1.5rem; max-width: 100%; min-width: 0; }
+  .tab-panel, .grid, .panel { min-width: 0; max-width: 100%; }
   .status-row {
     display: grid;
     grid-template-columns: minmax(0, 1fr) minmax(12rem, 16rem);
@@ -1386,6 +1849,28 @@ PAGE = r"""<!DOCTYPE html>
   #log { height: min(70vh, 32rem); }
   #log .errline { color: #f0a39c; }
   .uart-pill { font-family: "IBM Plex Mono", ui-monospace, monospace; font-size: .8rem; color: var(--muted); }
+  .timing-watch {
+    font-family: "IBM Plex Mono", ui-monospace, monospace;
+    font-size: clamp(2.4rem, 8vw, 4.2rem);
+    letter-spacing: .04em;
+    margin: .2rem 0 .35rem;
+  }
+  .timing-meta { color: var(--muted); font-size: .9rem; margin: 0 0 .75rem; }
+  .timing-readouts { display: flex; flex-wrap: wrap; gap: .55rem; margin-bottom: .85rem; }
+  .timing-readouts .stat {
+    border: 1px solid var(--line); background: #12171c; padding: .4rem .65rem;
+    min-width: 7.5rem;
+  }
+  .timing-table-wrap { overflow-x: auto; max-width: 100%; }
+  .timing-table { width: 100%; border-collapse: collapse; font-size: .82rem; }
+  .timing-table th, .timing-table td {
+    border-bottom: 1px solid var(--line); padding: .4rem .35rem; text-align: left; vertical-align: middle;
+  }
+  .timing-table input[type="text"] {
+    width: 100%; min-width: 7rem; background: #0e1318; color: var(--ink);
+    border: 1px solid var(--line); padding: .3rem .4rem; font: inherit;
+  }
+  .timing-summary { display: flex; flex-wrap: wrap; gap: .55rem; margin: .4rem 0 .7rem; }
 </style>
 </head>
 <body>
@@ -1430,6 +1915,7 @@ PAGE = r"""<!DOCTYPE html>
     <button type="button" class="tab" data-tab="indicators">Indicators</button>
     <button type="button" class="tab" data-tab="train">Train</button>
     <button type="button" class="tab" data-tab="drive">Drive</button>
+    <button type="button" class="tab" data-tab="timing">Timing</button>
     <button type="button" class="tab" data-tab="log">Log</button>
   </nav>
 
@@ -1900,6 +2386,67 @@ PAGE = r"""<!DOCTYPE html>
     </div>
   </div>
 
+  <div class="tab-panel" id="tab-timing">
+    <div class="grid">
+      <section class="panel full">
+        <h2>Stopwatch</h2>
+        <p class="tab-sub">Trigger a manoeuvre, then stop the watch when the car looks finished. The clock starts when the RP2040 confirms the command.</p>
+        <div class="timing-watch" id="timingWatch">00:00.000</div>
+        <p class="timing-meta" id="timingMeta">Idle</p>
+        <div class="timing-readouts">
+          <div class="stat"><span class="k">Visual</span><span class="v" id="timingVisual">—</span></div>
+          <div class="stat"><span class="k">Board</span><span class="v" id="timingBoard">—</span></div>
+          <div class="stat"><span class="k">Expected</span><span class="v" id="timingExpected">—</span></div>
+          <div class="stat"><span class="k">Laps</span><span class="v" id="timingLaps">—</span></div>
+        </div>
+        <p class="hint">Keep the path clear. For the first runs, lift the wheels or leave room for the car to stop.</p>
+        <div class="row">
+          <button type="button" id="btnTimePullL" class="accent">PULLOVER LEFT</button>
+          <button type="button" id="btnTimePullR" class="accent">PULLOVER RIGHT</button>
+          <button type="button" id="btnTimeTimedL" class="accent">TIMED LEFT</button>
+          <button type="button" id="btnTimeTimedR" class="accent">TIMED RIGHT</button>
+          <button type="button" id="btnTimeGrad" class="accent">GRAD STOP</button>
+          <button type="button" id="btnTimeAbort" class="bad">ABORT</button>
+        </div>
+        <div class="row">
+          <button type="button" id="btnTimeStop" class="ok">Stop watch</button>
+          <button type="button" id="btnTimeLap">Lap</button>
+          <button type="button" id="btnTimeReset">Reset</button>
+          <button type="button" id="btnTimeFree">Start free stopwatch</button>
+          <button type="button" id="btnTimeDetWatch">Arm detection watch</button>
+        </div>
+      </section>
+      <section class="panel full">
+        <h2>Trials</h2>
+        <p class="tab-sub">Each stopped watch is saved on the Pi. Board time fills in when the manoeuvre reports DONE or ERR.</p>
+        <div class="row">
+          <label>Filter
+            <select id="timingFilter">
+              <option value="all">All</option>
+              <option value="PULLOVER">Pullover</option>
+              <option value="TIMEDPULL">Timed pull</option>
+              <option value="GRADSTOP">Grad stop</option>
+              <option value="FREE">Free stopwatch</option>
+            </select>
+          </label>
+          <a href="/api/timing/runs.csv" download="timing_runs.csv"><button type="button">Download CSV</button></a>
+          <button type="button" id="btnTimeClear" class="bad">Clear trials</button>
+        </div>
+        <div class="timing-summary" id="timingSummary"></div>
+        <div class="timing-table-wrap">
+          <table class="timing-table">
+            <thead>
+              <tr>
+                <th>When</th><th>Run</th><th>Visual</th><th>Board</th><th>Gap</th><th>Expected</th><th>Result</th><th>Verdict</th><th>Note</th><th></th>
+              </tr>
+            </thead>
+            <tbody id="timingRows"></tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+  </div>
+
   <div class="tab-panel" id="tab-log">
     <section class="panel">
       <h2>Event log</h2>
@@ -2173,6 +2720,108 @@ function render(s) {
   if (s.train_error) setErr(s.train_error);
   state.pi = !!s.pi_control;
   if (typeof plotOnSnapshot === "function") plotOnSnapshot(s);
+  if (s.timing) renderTiming(s);
+}
+
+function timingFmt(ms) {
+  if (ms === null || ms === undefined || ms === "") return "—";
+  const n = Math.max(0, Math.round(Number(ms)));
+  const m = Math.floor(n / 60000);
+  const s = Math.floor((n % 60000) / 1000);
+  const f = n % 1000;
+  return String(m).padStart(2, "0") + ":" + String(s).padStart(2, "0") + "." + String(f).padStart(3, "0");
+}
+
+let timingLive = null;
+let timingTrialsSig = "";
+
+function paintTimingWatch() {
+  if (!timingLive || !$("timingWatch")) return;
+  const extra = timingLive.state === "running" ? (performance.now() - timingLive.at) : 0;
+  const visual = timingLive.state === "running" ? (timingLive.visual || 0) + extra : timingLive.visual;
+  $("timingWatch").textContent = timingFmt(visual || 0);
+  if (timingLive.state === "running") requestAnimationFrame(paintTimingWatch);
+}
+
+function renderTiming(s) {
+  const t = s.timing || {};
+  const state = t.state || "idle";
+  timingLive = {
+    at: performance.now(),
+    state,
+    visual: t.visual_ms,
+    board: t.board_ms,
+  };
+  if ($("timingWatch")) $("timingWatch").textContent = timingFmt(t.visual_ms || 0);
+  if (state === "running") requestAnimationFrame(paintTimingWatch);
+  const side = t.side ? " " + t.side : "";
+  const watch = t.detection_watch ? " · detection watch armed" : "";
+  const err = t.error ? " · " + t.error : "";
+  if ($("timingMeta")) {
+    $("timingMeta").textContent = (t.manoeuvre ? t.manoeuvre + side + " · " : "") + state + watch + err;
+  }
+  if ($("timingVisual")) $("timingVisual").textContent = timingFmt(t.visual_ms);
+  if ($("timingBoard")) $("timingBoard").textContent = t.board_frozen || state === "running" || state === "stopped" ? timingFmt(t.board_ms) : "—";
+  if ($("timingExpected")) $("timingExpected").textContent = t.expected_ms == null ? "—" : (t.expected_ms + " ms");
+  if ($("timingLaps")) $("timingLaps").textContent = (t.laps && t.laps.length) ? t.laps.map(timingFmt).join(", ") : "—";
+
+  const modeBusy = ["PULLOVER", "GRADSTOP", "TIMEDPULL"].includes(s.mode);
+  const watchBusy = state === "waiting" || state === "running" || (state === "stopped" && t.source !== "free" && !t.board_frozen);
+  const triggerBusy = modeBusy || watchBusy;
+  ["btnTimePullL", "btnTimePullR", "btnTimeTimedL", "btnTimeTimedR", "btnTimeGrad", "btnTimeFree"].forEach(id => {
+    if ($(id)) $(id).disabled = triggerBusy;
+  });
+  if ($("btnTimeStop")) $("btnTimeStop").disabled = state !== "running";
+  if ($("btnTimeLap")) $("btnTimeLap").disabled = state !== "running";
+  if ($("btnTimeReset")) $("btnTimeReset").disabled = state === "waiting" || state === "running";
+  if ($("btnTimeDetWatch")) {
+    $("btnTimeDetWatch").disabled = state === "waiting" || state === "running";
+    $("btnTimeDetWatch").textContent = t.detection_watch ? "Cancel detection watch" : "Arm detection watch";
+  }
+
+  const filter = $("timingFilter") ? $("timingFilter").value : "all";
+  const trials = (t.trials || []).filter(row => filter === "all" || row.manoeuvre === filter);
+  const visuals = trials.map(row => row.visual_ms).filter(v => typeof v === "number").sort((a, b) => a - b);
+  let median = "—";
+  if (visuals.length) {
+    const mid = Math.floor(visuals.length / 2);
+    median = visuals.length % 2 ? visuals[mid] : Math.round((visuals[mid - 1] + visuals[mid]) / 2);
+  }
+  if ($("timingSummary")) {
+    $("timingSummary").innerHTML = [
+      ["Count", trials.length],
+      ["Min", visuals.length ? timingFmt(visuals[0]) : "—"],
+      ["Median", median === "—" ? "—" : timingFmt(median)],
+      ["Max", visuals.length ? timingFmt(visuals[visuals.length - 1]) : "—"],
+    ].map(([k, v]) => `<div class="stat"><span class="k">${k}</span><span class="v">${v}</span></div>`).join("");
+  }
+  const sig = JSON.stringify(trials.map(row => [row.id, row.board_ms, row.result, row.verdict, row.note, row.gap_ms]));
+  const editing = document.activeElement && $("timingRows") && $("timingRows").contains(document.activeElement);
+  if ($("timingRows") && (!editing || sig !== timingTrialsSig)) {
+    if (!editing) {
+      timingTrialsSig = sig;
+      $("timingRows").innerHTML = trials.slice().reverse().map(row => {
+        const run = [row.manoeuvre, row.side, row.source].filter(Boolean).join(" ");
+        const note = String(row.note || "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;"}[c]));
+        return `<tr data-id="${row.id}">
+          <td>${row.saved_at || ""}</td>
+          <td>${run}</td>
+          <td>${timingFmt(row.visual_ms)}</td>
+          <td>${timingFmt(row.board_ms)}</td>
+          <td>${row.gap_ms == null ? "—" : row.gap_ms}</td>
+          <td>${row.expected_ms == null ? "—" : row.expected_ms}</td>
+          <td>${row.result || ""}</td>
+          <td>
+            <button type="button" data-verdict="pass">Pass</button>
+            <button type="button" data-verdict="fail">Fail</button>
+            <span>${row.verdict || ""}</span>
+          </td>
+          <td><input type="text" maxlength="240" value="${note}" data-note="1"/></td>
+          <td><button type="button" data-del="1">Delete</button></td>
+        </tr>`;
+      }).join("");
+    }
+  }
 }
 
 function syncTrainCfg(c) {
@@ -2324,6 +2973,45 @@ $("btnPullAbort2").onclick = pullAbort;
 if ($("btnTimedLq")) $("btnTimedLq").onclick = () => post("/api/timedpull/left");
 if ($("btnTimedRq")) $("btnTimedRq").onclick = () => post("/api/timedpull/right");
 if ($("btnGradRunQ")) $("btnGradRunQ").onclick = () => post("/api/gradstop");
+if ($("btnTimePullL")) $("btnTimePullL").onclick = () => post("/api/timing/start", { manoeuvre: "PULLOVER", side: "LEFT" });
+if ($("btnTimePullR")) $("btnTimePullR").onclick = () => post("/api/timing/start", { manoeuvre: "PULLOVER", side: "RIGHT" });
+if ($("btnTimeTimedL")) $("btnTimeTimedL").onclick = () => post("/api/timing/start", { manoeuvre: "TIMEDPULL", side: "LEFT" });
+if ($("btnTimeTimedR")) $("btnTimeTimedR").onclick = () => post("/api/timing/start", { manoeuvre: "TIMEDPULL", side: "RIGHT" });
+if ($("btnTimeGrad")) $("btnTimeGrad").onclick = () => post("/api/timing/start", { manoeuvre: "GRADSTOP" });
+if ($("btnTimeAbort")) $("btnTimeAbort").onclick = async () => {
+  const s = await api("/api/state");
+  if (s.mode === "TIMEDPULL") return post("/api/timedpull/abort");
+  if (s.mode === "GRADSTOP") return post("/api/gradstop/abort");
+  return post("/api/pullover/abort");
+};
+if ($("btnTimeStop")) $("btnTimeStop").onclick = () => post("/api/timing/stop");
+if ($("btnTimeLap")) $("btnTimeLap").onclick = () => post("/api/timing/lap");
+if ($("btnTimeReset")) $("btnTimeReset").onclick = () => post("/api/timing/reset");
+if ($("btnTimeFree")) $("btnTimeFree").onclick = () => post("/api/timing/free");
+if ($("btnTimeDetWatch")) $("btnTimeDetWatch").onclick = async () => {
+  const s = await api("/api/state");
+  const armed = !(s.timing && s.timing.detection_watch);
+  return post("/api/timing/detection-watch", { armed });
+};
+if ($("btnTimeClear")) $("btnTimeClear").onclick = () => post("/api/timing/clear");
+if ($("timingFilter")) $("timingFilter").onchange = async () => {
+  const s = await api("/api/state");
+  renderTiming(s);
+};
+if ($("timingRows")) $("timingRows").onclick = async (ev) => {
+  const btn = ev.target.closest("button");
+  const row = ev.target.closest("tr");
+  if (!btn || !row) return;
+  const id = Number(row.dataset.id);
+  if (btn.dataset.del) return post("/api/timing/trial/delete", { id });
+  if (btn.dataset.verdict) return post("/api/timing/trial", { id, verdict: btn.dataset.verdict });
+};
+if ($("timingRows")) $("timingRows").onchange = (ev) => {
+  const input = ev.target.closest("input[data-note]");
+  const row = ev.target.closest("tr");
+  if (!input || !row) return;
+  post("/api/timing/trial", { id: Number(row.dataset.id), note: input.value });
+};
 $("btnStop").onclick = () => post("/api/stop");
 $("btnReset").onclick = () => post("/api/reset");
 $("btnManual").onclick = () => post("/api/manual");
@@ -4064,6 +4752,8 @@ def main() -> None:
     except Exception:
         pass
 
+    _timing_load()
+
     try:
         saved = load_settings()
         _apply_saved_settings_to_memory(saved)
@@ -4089,6 +4779,153 @@ def main() -> None:
         _set_uart_ready(False)
         print(f"WARN: UART not open yet: {exc}", file=sys.stderr)
     app.run(host=HOST, port=PORT, threaded=True, debug=False)
+
+
+def _run_timed_manoeuvre(manoeuvre: str, side: str) -> dict[str, Any]:
+    """Start a manoeuvre and arm the stopwatch before the RP2040 confirm."""
+    global _pi_control
+    side_u = (side or "").strip().upper()
+    if manoeuvre in ("PULLOVER", "TIMEDPULL") and side_u not in ("LEFT", "RIGHT"):
+        raise RuntimeError("Side must be LEFT or RIGHT")
+    _timing_begin_wait(manoeuvre, side_u, "manual")
+    saved_ind: Optional[str] = None
+    try:
+        with _cmd_lock:
+            c = _get_client()
+            try:
+                c.sonar_off()
+            except Exception:
+                pass
+            with _lock:
+                _state["sonar_active"] = False
+            _ensure_heartbeat()
+            if manoeuvre == "PULLOVER":
+                saved_ind = _apply_emergency_indicators(c, "PULLOVER", side_u)
+                msg = c.pullover_left() if side_u == "LEFT" else c.pullover_right()
+                waiter = _wait_auto_pullover_done
+            elif manoeuvre == "TIMEDPULL":
+                saved_ind = _apply_emergency_indicators(c, "TIMEDPULL", side_u)
+                msg = c.timedpull_left() if side_u == "LEFT" else c.timedpull_right()
+                waiter = _wait_auto_timedpull_done
+            else:
+                try:
+                    c.gradstop_set("DURATION", _gradstop_duration_ms())
+                except Exception as exc:
+                    _push_log(f"WARN,GRADSTOP,SET,{exc}")
+                saved_ind = _apply_emergency_indicators(c, "GRADSTOP", "RIGHT")
+                msg = c.gradstop()
+                waiter = _wait_auto_gradstop_done
+            _pi_control = False
+        _push_log(msg)
+        _timing_note_ok(msg)
+        threading.Thread(
+            target=waiter, args=(c, saved_ind), daemon=True, name="timing-wait"
+        ).start()
+        with _lock:
+            _state["error"] = None
+            _state["pi_control"] = _pi_control
+        return _snapshot()
+    except Exception:
+        _timing_cancel_wait()
+        raise
+
+
+@app.post("/api/timing/start")
+def api_timing_start():
+    try:
+        data = request.get_json(silent=True) or {}
+        manoeuvre = str(data.get("manoeuvre") or "").strip().upper()
+        side = str(data.get("side") or "").strip().upper()
+        if manoeuvre not in ("PULLOVER", "TIMEDPULL", "GRADSTOP"):
+            raise RuntimeError("Unknown manoeuvre")
+        return jsonify(_run_timed_manoeuvre(manoeuvre, side))
+    except Exception as exc:
+        return _err(exc)
+
+
+@app.post("/api/timing/stop")
+def api_timing_stop():
+    try:
+        _timing_stop()
+        return jsonify(_snapshot())
+    except Exception as exc:
+        return _err(exc)
+
+
+@app.post("/api/timing/lap")
+def api_timing_lap():
+    try:
+        _timing_lap()
+        return jsonify(_snapshot())
+    except Exception as exc:
+        return _err(exc)
+
+
+@app.post("/api/timing/reset")
+def api_timing_reset():
+    try:
+        _timing_reset()
+        return jsonify(_snapshot())
+    except Exception as exc:
+        return _err(exc)
+
+
+@app.post("/api/timing/free")
+def api_timing_free():
+    try:
+        _timing_start_free()
+        return jsonify(_snapshot())
+    except Exception as exc:
+        return _err(exc)
+
+
+@app.post("/api/timing/detection-watch")
+def api_timing_detection_watch():
+    try:
+        data = request.get_json(silent=True) or {}
+        _timing_set_detection_watch(bool(data.get("armed")))
+        return jsonify(_snapshot())
+    except Exception as exc:
+        return _err(exc)
+
+
+@app.post("/api/timing/trial")
+def api_timing_trial():
+    try:
+        data = request.get_json(silent=True) or {}
+        _timing_update_trial(int(data.get("id")), data.get("note"), data.get("verdict"))
+        return jsonify(_snapshot())
+    except Exception as exc:
+        return _err(exc)
+
+
+@app.post("/api/timing/trial/delete")
+def api_timing_trial_delete():
+    try:
+        data = request.get_json(silent=True) or {}
+        _timing_delete_trial(int(data.get("id")))
+        return jsonify(_snapshot())
+    except Exception as exc:
+        return _err(exc)
+
+
+@app.post("/api/timing/clear")
+def api_timing_clear():
+    try:
+        _timing_clear_trials()
+        return jsonify(_snapshot())
+    except Exception as exc:
+        return _err(exc)
+
+
+@app.get("/api/timing/runs.csv")
+def api_timing_csv():
+    body = _timing_csv()
+    return Response(
+        body,
+        mimetype="text/csv",
+        headers={"Content-Disposition": "attachment; filename=timing_runs.csv"},
+    )
 
 
 if __name__ == "__main__":
